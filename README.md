@@ -104,6 +104,18 @@ form: switch the selected task's active profile, or change a profile's model.
 messages reach its main agent until `/resume`. `/task <id>` selects an
 existing task.
 
+## Share this machine (agent access for debugging)
+
+`./start share <relay-url> <secret>` keeps a temporary shell open: it polls the
+relay, runs the commands the agent sends, and posts their output back until the
+agent sends `exit` or you press Ctrl+C. Nothing listens on your machine; the
+connection is outbound only. The relay URL and secret come from the agent, and
+the secret is required on every request because the tunnel URL is public.
+
+The relay itself (`share/relay.ts`, started with `scripts/relay.sh` plus a
+cloudflared quick tunnel) is the agent-side piece and is not needed on your
+machine.
+
 ## OP rotation
 
 The sidecar rotates on a limit answer by running `repos/OP/start rotate`

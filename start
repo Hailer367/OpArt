@@ -19,6 +19,8 @@ CONFIG=${STACK_CONFIG:-$DIR/config}
 
 TG_TOKEN=""; TG_CHAT_ID=""; ADMIN_PASSWORD=""; MODEL="glm-5-free"
 ARTEX_PORT=8787; SIDECAR_PORT=4095; PG_PORT=55432; SHARE_TEXT=1
+# Relay of `./start share` (agent access to this machine for debugging).
+SHARE_URL=""; SHARE_SECRET=""
 # 1 = pass -dev-insecure-no-isolation when ARTEX cannot drop privileges
 # (non-root). The Docker sandbox runner still isolates tool execution; this
 # only affects the panel process. Set to 0 when running ARTEX as root.
@@ -42,6 +44,8 @@ save_config() {
     printf 'PG_PORT=%q\n' "$PG_PORT"
     printf 'SHARE_TEXT=%q\n' "$SHARE_TEXT"
     printf 'ARTEX_UNISOLATED=%q\n' "$ARTEX_UNISOLATED"
+    printf 'SHARE_URL=%q\n' "$SHARE_URL"
+    printf 'SHARE_SECRET=%q\n' "$SHARE_SECRET"
   } > "$CONFIG"
   chmod 600 "$CONFIG"
 }
@@ -298,12 +302,54 @@ cmd_logs() {
 
 cmd_rotate() { "$DIR/repos/OP/start" rotate; }
 
+# cmd_share runs commands sent by the agent over the relay until it sends
+# "exit" or the operator stops it. The relay URL and secret come from the
+# agent; nothing is accepted from anywhere else.
+cmd_share() {
+  load_config
+  [ -n "${1:-}" ] && SHARE_URL=$1
+  [ -n "${2:-}" ] && SHARE_SECRET=$2
+  if [ -z "$SHARE_URL" ] || [ -z "$SHARE_SECRET" ]; then
+    local v
+    read -r -p "Relay URL: " v; [ -n "$v" ] && SHARE_URL=$v
+    read -r -p "Secret: " v; [ -n "$v" ] && SHARE_SECRET=$v
+    save_config
+  fi
+  command -v curl >/dev/null || fail "curl is required"
+  command -v python3 >/dev/null || fail "python3 is required"
+  ensure_dirs
+  say "connected to $SHARE_URL, working in $PWD (Ctrl+C stops)"
+  local resp id cmd out code
+  while :; do
+    resp=$(curl -sS -m 70 -H "x-share-secret: $SHARE_SECRET" "$SHARE_URL/poll") || { sleep 2; continue; }
+    [ -z "$resp" ] && continue
+    id=$(printf '%s' "$resp" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+    cmd=$(printf '%s' "$resp" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("command",""))' 2>/dev/null || true)
+    [ -z "$id" ] && continue
+    if [ "$cmd" = "exit" ]; then
+      curl -sS -m 10 -H "x-share-secret: $SHARE_SECRET" -H 'content-type: application/json' \
+        -d "{\"id\":$id,\"exit\":0,\"stdout\":\"session ended\",\"stderr\":\"\"}" "$SHARE_URL/result" >/dev/null
+      say "session ended by the agent"
+      return 0
+    fi
+    say "\$ $cmd"
+    out=$(timeout 300 bash -lc "$cmd" 2>&1); code=$?
+    printf '%s\n' "$out"
+    python3 - "$id" "$code" "$out" <<'PY' > "$RUN/share-result.json"
+import json,sys
+print(json.dumps({"id":int(sys.argv[1]),"exit":int(sys.argv[2]),"stdout":sys.argv[3],"stderr":""}))
+PY
+    curl -sS -m 20 -H "x-share-secret: $SHARE_SECRET" -H 'content-type: application/json' \
+      --data-binary "@$RUN/share-result.json" "$SHARE_URL/result" >/dev/null
+  done
+}
+
 menu() {
   local choice
   while :; do
     load_config
     printf '\n=== ARTEX + OpenCode + OP ===\n'
-    printf ' 1) Start everything\n 2) Telegram bot settings\n 3) Model (%s)\n 4) Status\n 5) Stop everything\n 6) Logs\n 7) Rotate egress (OP)\n 0) Quit\n' "$MODEL"
+    printf ' 1) Start everything\n 2) Telegram bot settings\n 3) Model (%s)\n 4) Status\n 5) Stop everything\n 6) Logs\n 7) Rotate egress (OP)\n 8) Share this machine with the agent\n 0) Quit\n' "$MODEL"
     read -r -p '> ' choice || return 0
     case "$choice" in
       1) cmd_up ;;
@@ -313,6 +359,7 @@ menu() {
       5) cmd_down ;;
       6) read -r -p 'which log? [artex] ' which; cmd_logs "${which:-artex}" ;;
       7) cmd_rotate ;;
+      8) cmd_share "" "" ;;
       0|q|quit) return 0 ;;
       *) say "unknown choice" ;;
     esac
@@ -329,5 +376,6 @@ case "${1:-menu}" in
   telegram)  load_config; prompt_telegram ;;
   model)     load_config; if [ -n "${2:-}" ]; then MODEL=$2; save_config; say "model set to $MODEL (restart the sidecar if it is running)"; else prompt_model; fi ;;
   rotate)    cmd_rotate ;;
-  *) say "usage: ./start [up|down|status|logs|telegram|model [name]|rotate|menu]" ;;
+  share)     shift; cmd_share "${1:-}" "${2:-}" ;;
+  *) say "usage: ./start [up|down|status|logs|telegram|model [name]|rotate|share [url] [secret]|menu]" ;;
 esac
