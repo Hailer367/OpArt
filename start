@@ -32,7 +32,7 @@ SHARE_URL=""; SHARE_SECRET=""
 # (the patched OpenCode server owns model resolution, credentials and the free
 # tier; the sidecar then only forwards to it).
 MODEL_SOURCE=sidecar
-OPENCODE_SERVER_PORT=4096; OPENCODE_SERVER_PASSWORD=""
+OPENCODE_SERVER_PORT=14096; OPENCODE_SERVER_PASSWORD=""
 # 1 = pass -dev-insecure-no-isolation when ARTEX cannot drop privileges
 # (non-root). The Docker sandbox runner still isolates tool execution; this
 # only affects the panel process. Set to 0 when running ARTEX as root.
