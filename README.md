@@ -116,6 +116,22 @@ The relay itself (`share/relay.ts`, started with `scripts/relay.sh` plus a
 cloudflared quick tunnel) is the agent-side piece and is not needed on your
 machine.
 
+## Model source
+
+`MODEL_SOURCE` in `./config` (menu option 9) picks where models come from:
+
+- `sidecar` (default): the sidecar builds the provider itself with
+  `@opencode/ai`.
+- `opencode`: the patched OpenCode server (from `repos/opencode`) owns model
+  resolution, credentials and the free tier; the sidecar forwards to its
+  `/api/experimental/openai` endpoint and keeps doing OP rotation and the
+  OpenAI translation for clients.
+
+The OpenCode patch (`patches/opencode-opart.patch`) adds that raw endpoint:
+`POST /api/experimental/openai/chat/completions` with OpenAI request/response
+(streaming included), backed by the server's `ModelResolver` and `AI.Service`
+and nothing else - no session loop, prompts or tools of OpenCode run.
+
 ## OP rotation
 
 The sidecar rotates on a limit answer by running `repos/OP/start rotate`

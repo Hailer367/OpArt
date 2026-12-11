@@ -1,0 +1,492 @@
+diff --git a/packages/core/src/instance.ts b/packages/core/src/instance.ts
+index ba0e771a..ffd593fd 100644
+--- a/packages/core/src/instance.ts
++++ b/packages/core/src/instance.ts
+@@ -20,6 +20,7 @@ import { Formatter } from "./formatter.js"
+ import { FileSystem } from "./filesystem.js"
+ import { FileSystemSearch } from "./filesystem/search.js"
+ import { Generate } from "./generate.js"
++import { OpenAIChat } from "./openai-chat.js"
+ import { Voice } from "./voice.js"
+ import { UsageLimits } from "./usage-limits.js"
+ import { Form } from "./form.js"
+@@ -113,6 +114,7 @@ const nodes = [
+   ReferenceInstructions.node,
+   Form.node,
+   Generate.node,
++  OpenAIChat.node,
+   Voice.node,
+   UsageLimits.node,
+   McpTool.node,
+diff --git a/packages/core/src/openai-chat.ts b/packages/core/src/openai-chat.ts
+new file mode 100644
+index 00000000..203c7ee6
+--- /dev/null
++++ b/packages/core/src/openai-chat.ts
+@@ -0,0 +1,327 @@
++/**
++ * OpenAI-compatible chat completions over the configured provider layer.
++ *
++ * This is a transport adapter, not an agent: the caller's system prompt,
++ * messages and tool definitions are sent as given, and nothing from the
++ * session loop, the built-in prompts or the tool registry runs here.
++ */
++export * as OpenAIChat from "./openai-chat.js"
++
++import { ai, AI, Message, ToolDefinition, type ToolChoice } from "@opencode/ai/effect"
++import { makeLocationNode } from "@opencode/util/effect/app-node"
++import { Context, Effect, Layer, Stream } from "effect"
++import { App } from "./app.js"
++import { aiClient, aiHttpClient } from "./effect/app-node-platform.js"
++import { Model } from "./model.js"
++import { ModelResolver } from "./model-resolver.js"
++
++export type Body = Record<string, unknown>
++
++/** A completion, or the frames of a streaming one. */
++export interface Result {
++  readonly status: number
++  readonly body?: Record<string, unknown>
++  readonly frames?: Stream.Stream<string, never>
++}
++
++export interface Interface {
++  readonly completions: (body: Body) => Effect.Effect<Result>
++}
++
++export class Service extends Context.Service<Service, Interface>()("@opencode/OpenAIChat") {}
++
++const text = (value: unknown, where: string): string => {
++  if (value === undefined || value === null) return ""
++  if (typeof value === "string") return value
++  if (!Array.isArray(value)) throw new Error(`${where}: unsupported content`)
++  return value
++    .map((part) => {
++      const item = part as { type?: string; text?: string }
++      if (item.type !== "text") throw new Error(`${where}: unsupported content part "${item.type}" (only text)`)
++      return item.text ?? ""
++    })
++    .join("\n")
++}
++
++const argumentsOf = (raw: unknown): unknown => {
++  if (typeof raw !== "string" || raw.trim() === "") return {}
++  try {
++    return JSON.parse(raw)
++  } catch {
++    return { _raw: raw }
++  }
++}
++
++const convert = (body: Body) => {
++  if (!Array.isArray(body.messages)) throw new Error("messages is required")
++  const system: string[] = []
++  const messages: Message[] = []
++  for (const [index, raw] of body.messages.entries()) {
++    const message = raw as Record<string, any>
++    const where = `messages[${index}]`
++    switch (message.role) {
++      case "system":
++      case "developer":
++        system.push(text(message.content, where))
++        break
++      case "user":
++        messages.push(Message.user(text(message.content, where)))
++        break
++      case "assistant": {
++        const parts: Array<Record<string, unknown>> = []
++        const content = text(message.content, where)
++        if (content !== "") parts.push({ type: "text", text: content })
++        for (const call of Array.isArray(message.tool_calls) ? (message.tool_calls as Array<Record<string, any>>) : []) {
++          parts.push({
++            type: "tool-call",
++            id: String(call.id ?? ""),
++            name: String(call.function?.name ?? ""),
++            input: argumentsOf(call.function?.arguments),
++          })
++        }
++        if (parts.length > 0) messages.push(Message.assistant(parts as never))
++        break
++      }
++      case "tool":
++        messages.push(
++          Message.tool({
++            id: String(message.tool_call_id ?? ""),
++            name: String(message.name ?? ""),
++            result: text(message.content, where),
++          }),
++        )
++        break
++      default:
++        throw new Error(`${where}: unsupported role "${String(message.role)}"`)
++    }
++  }
++  const tools = (Array.isArray(body.tools) ? (body.tools as Array<Record<string, any>>) : [])
++    .filter((tool) => tool.type === "function" && typeof tool.function?.name === "string")
++    .map((tool) =>
++      ToolDefinition.make({
++        name: tool.function.name,
++        description: String(tool.function.description ?? ""),
++        inputSchema: (tool.function.parameters ?? { type: "object", properties: {} }) as never,
++      }),
++    )
++  let toolChoice: ToolChoice.Input | undefined
++  if (typeof body.tool_choice === "string") toolChoice = body.tool_choice as ToolChoice.Mode
++  else if (body.tool_choice !== null && typeof body.tool_choice === "object" && (body.tool_choice as any).type === "function")
++    toolChoice = { type: "tool", name: String((body.tool_choice as any).function?.name ?? "") }
++  const number = (value: unknown) => (typeof value === "number" ? value : undefined)
++  const stop = body.stop
++  const options = {
++    maxTokens: number(body.max_tokens) ?? number(body.max_completion_tokens),
++    temperature: number(body.temperature),
++    topP: number(body.top_p),
++    topK: number(body.top_k),
++    seed: number(body.seed),
++    presencePenalty: number(body.presence_penalty),
++    frequencyPenalty: number(body.frequency_penalty),
++    stop: typeof stop === "string" ? [stop] : Array.isArray(stop) ? stop.map(String) : undefined,
++    native: typeof body.reasoning_effort === "string" ? { reasoningEffort: body.reasoning_effort } : undefined,
++  }
++  return {
++    system: system.length > 0 ? system.join("\n\n") : undefined,
++    messages,
++    tools,
++    toolChoice,
++    options: Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)),
++  }
++}
++
++const reason = (value: string | undefined): string => {
++  switch (value) {
++    case "length":
++      return "length"
++    case "tool-calls":
++      return "tool_calls"
++    case "content-filter":
++      return "content_filter"
++    default:
++      return "stop"
++  }
++}
++
++const usageOf = (usage: Record<string, any>) => ({
++  prompt_tokens: usage.inputTokens ?? 0,
++  completion_tokens: usage.outputTokens ?? 0,
++  total_tokens: usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0),
++})
++
++const statusOf = (error: unknown): number => {
++  const value = error as { status?: unknown; reason?: { http?: { status?: unknown } } }
++  const raw = value?.status ?? value?.reason?.http?.status
++  return typeof raw === "number" ? raw : 502
++}
++
++const failure = (error: unknown): Result => ({
++  status: statusOf(error),
++  body: {
++    error: {
++      message: error instanceof Error ? error.message : String(error),
++      type: "provider_error",
++      code: String(statusOf(error)),
++    },
++  },
++})
++
++export const layer = Layer.effect(
++  Service,
++  Effect.gen(function* () {
++    const resolver = yield* ModelResolver.Service
++    const models = yield* Model.Service
++    const llm = yield* AI.Service
++
++    const resolve = Effect.fnUntraced(function* (modelID: string) {
++      if (modelID.includes("/"))
++        return {
++          providerID: modelID.slice(0, modelID.indexOf("/")),
++          id: modelID.slice(modelID.indexOf("/") + 1),
++        }
++      const available = yield* models.available(["chat"])
++      const match =
++        available.find((model) => model.id === modelID && model.providerID === "opencode") ??
++        available.find((model) => model.id === modelID)
++      return match === undefined ? undefined : { providerID: match.providerID, id: match.id }
++    })
++
++    const completions = Effect.fn("OpenAIChat.completions")(function* (body: Body) {
++      const modelID = typeof body.model === "string" ? body.model : ""
++      if (modelID === "")
++        return { status: 400, body: { error: { message: "model is required", type: "invalid_request_error" } } }
++      const ref = yield* resolve(modelID)
++      if (ref === undefined)
++        return {
++          status: 404,
++          body: { error: { message: `Model not found: ${modelID}`, type: "invalid_request_error", code: "model_not_found" } },
++        }
++      const resolved = yield* resolver.resolve(ref).pipe(Effect.catch(() => Effect.succeed(undefined)))
++      if (resolved === undefined)
++        return {
++          status: 404,
++          body: {
++            error: { message: `Model not available: ${modelID}`, type: "invalid_request_error", code: "model_not_found" },
++          },
++        }
++      let prepared: ReturnType<typeof convert>
++      try {
++        prepared = convert(body)
++      } catch (error) {
++        return {
++          status: 400,
++          body: { error: { message: error instanceof Error ? error.message : String(error), type: "invalid_request_error" } },
++        }
++      }
++      const request = ai.request({
++        model: resolved.model,
++        ...(prepared.system === undefined ? {} : { system: prepared.system }),
++        messages: prepared.messages,
++        tools: prepared.tools,
++        ...(prepared.toolChoice === undefined ? {} : { toolChoice: prepared.toolChoice }),
++        ...prepared.options,
++        http: { headers: { "x-opencode-session": crypto.randomUUID() }, fetch: resolved.fetch },
++      })
++
++      const id = `chatcmpl-${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
++      const created = Math.floor(Date.now() / 1000)
++
++      if (body.stream === true) {
++        let toolIndex = -1
++        const chunk = (delta: unknown, finish: string | null = null, extra: object = {}) => ({
++          id,
++          object: "chat.completion.chunk",
++          created,
++          model: modelID,
++          choices: [{ index: 0, delta, finish_reason: finish }],
++          ...extra,
++        })
++        const frames = (event: Record<string, any>): string[] => {
++          const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
++          switch (event.type) {
++            case "text-delta":
++              return [frame(chunk({ content: event.text }))]
++            case "reasoning-delta":
++              return [frame(chunk({ reasoning_content: event.text }))]
++            case "tool-call":
++              toolIndex++
++              return [
++                frame(
++                  chunk({
++                    tool_calls: [
++                      {
++                        index: toolIndex,
++                        id: event.id,
++                        type: "function",
++                        function: { name: event.name, arguments: JSON.stringify(event.input ?? {}) },
++                      },
++                    ],
++                  }),
++                ),
++              ]
++            case "finish":
++              return [
++                frame(
++                  chunk({}, reason(event.reason), event.usage === undefined ? {} : { usage: usageOf(event.usage) }),
++                ),
++              ]
++            default:
++              return []
++          }
++        }
++        return {
++          status: 200,
++          frames: llm
++            .stream(request)
++            .pipe(
++              Stream.mapArray((events: ReadonlyArray<Record<string, any>>) => events.flatMap(frames)),
++              Stream.concat(Stream.make("data: [DONE]\n\n")),
++            ) as Stream.Stream<string, never>,
++        }
++      }
++
++      return yield* llm.generate(request).pipe(
++        Effect.map(
++          (response): Result => {
++            const content = Message.text(response.message)
++            const calls = Message.toolCalls(response.message).map((call) => ({
++              id: call.id,
++              type: "function",
++              function: { name: call.name, arguments: JSON.stringify(call.input ?? {}) },
++            }))
++            return {
++              status: 200,
++              body: {
++                id,
++                object: "chat.completion",
++                created,
++                model: modelID,
++                choices: [
++                  {
++                    index: 0,
++                    message: {
++                      role: "assistant",
++                      content: calls.length > 0 && content === "" ? null : content,
++                      ...(calls.length === 0 ? {} : { tool_calls: calls }),
++                    },
++                    finish_reason: reason(response.finish?.reason),
++                  },
++                ],
++                ...(response.usage === undefined ? {} : { usage: usageOf(response.usage as never) }),
++              },
++            }
++          },
++        ),
++        Effect.catch((error) => Effect.succeed(failure(error))),
++      )
++    })
++
++    return Service.of({ completions })
++  }),
++)
++
++export const node = makeLocationNode({
++  service: Service,
++  layer,
++  deps: [App.node, ModelResolver.node, Model.node, aiClient, aiHttpClient],
++})
+diff --git a/packages/protocol/src/api.ts b/packages/protocol/src/api.ts
+index 086f9eac..5f76fdf3 100644
+--- a/packages/protocol/src/api.ts
++++ b/packages/protocol/src/api.ts
+@@ -2,6 +2,7 @@ import { Context } from "effect"
+ import { HttpApi, HttpApiGroup, HttpApiMiddleware, OpenApi } from "effect/http-api"
+ import { SchemaErrorMiddleware } from "./middleware/schema-error.js"
+ import { GenerateGroup } from "./groups/generate.js"
++import { ChatGroup } from "./groups/chat.js"
+ import { ExperimentalGroup } from "./groups/experimental.js"
+ import { VoiceGroup } from "./groups/voice.js"
+ import { MessageGroup } from "./groups/message.js"
+@@ -175,6 +176,7 @@ const makeApiFromGroup = <
+     .add(MessageGroup)
+     .add(ModelGroup.middleware(locationMiddleware))
+     .add(GenerateGroup)
++    .add(ChatGroup)
+     .add(VoiceGroup)
+     .add(ProviderGroup.middleware(locationMiddleware))
+     .add(IntegrationGroup.middleware(locationMiddleware))
+diff --git a/packages/protocol/src/groups/chat.ts b/packages/protocol/src/groups/chat.ts
+new file mode 100644
+index 00000000..a89a8ae8
+--- /dev/null
++++ b/packages/protocol/src/groups/chat.ts
+@@ -0,0 +1,51 @@
++import { Schema } from "effect"
++import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
++import {
++  InvalidRequestError,
++  ModelNotFoundError,
++  ProviderRequestError,
++  ServiceUnavailableError,
++} from "../errors.js"
++
++/**
++ * OpenAI-compatible chat endpoint over the server's own model layer.
++ *
++ * The body is permissive on purpose: OpenAI clients send many optional fields,
++ * and the handler reads the ones it supports. Model resolution, credentials and
++ * the free tier are the server's, not the caller's.
++ */
++export const ChatBody = Schema.StructWithRest(
++  Schema.Struct({
++    model: Schema.optional(Schema.String),
++    messages: Schema.optional(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
++  }),
++  [Schema.Record(Schema.String, Schema.Unknown)],
++).annotate({ identifier: "OpenAIChatBody" })
++export type ChatBody = typeof ChatBody.Type
++
++/** A chunk or a full completion: the handler returns a raw response either way. */
++const ChatResponse = Schema.Record(Schema.String, Schema.Unknown).annotate({ identifier: "OpenAIChatResponse" })
++
++export const ChatGroup = HttpApiGroup.make("server.openai")
++  .add(
++    // The path ends in /chat/completions so an ARTEX OpenAI profile can use
++    // http://host:PORT/api/experimental/openai as its base URL.
++    HttpApiEndpoint.post("chat.completions", "/api/experimental/openai/chat/completions", {
++      payload: ChatBody,
++      success: ChatResponse,
++      error: [InvalidRequestError, ModelNotFoundError, ProviderRequestError, ServiceUnavailableError],
++    }).annotateMerge(
++      OpenApi.annotations({
++        identifier: "openai.chat.completions",
++        summary: "Chat completions (OpenAI-compatible)",
++        description:
++          "Run one chat completion through the server's provider layer. Streaming (`stream: true`) answers with OpenAI SSE chunks. System prompt, messages and tool definitions are used as sent; no agent loop, prompt or tool of the server runs.",
++      }),
++    ),
++  )
++  .annotateMerge(
++    OpenApi.annotations({
++      title: "openai",
++      description: "OpenAI-compatible access to the configured models.",
++    }),
++  )
+diff --git a/packages/server/src/handlers.ts b/packages/server/src/handlers.ts
+index b31218d4..b862d86a 100644
+--- a/packages/server/src/handlers.ts
++++ b/packages/server/src/handlers.ts
+@@ -1,5 +1,6 @@
+ import { Layer } from "effect"
+ import { GenerateHandler } from "./handlers/generate"
++import { ChatHandler } from "./handlers/chat"
+ import { VoiceHandler } from "./handlers/voice"
+ import { MessageHandler } from "./handlers/message"
+ import { ModelHandler } from "./handlers/model"
+@@ -46,6 +47,7 @@ export const handlers = Layer.mergeAll(
+   MessageHandler,
+   ModelHandler,
+   GenerateHandler,
++  ChatHandler,
+   VoiceHandler,
+   ProviderHandler,
+   IntegrationHandler,
+diff --git a/packages/server/src/handlers/chat.ts b/packages/server/src/handlers/chat.ts
+new file mode 100644
+index 00000000..9cf065ba
+--- /dev/null
++++ b/packages/server/src/handlers/chat.ts
+@@ -0,0 +1,37 @@
++import { OpenAIChat } from "@opencode/core/openai-chat"
++import { Location } from "@opencode/core/location"
++import { LocationServiceMap } from "@opencode/core/location-service-map"
++import { AbsolutePath } from "@opencode/core/schema"
++import { Global } from "@opencode/util/global"
++import { Effect } from "effect"
++import { HttpApiBuilder } from "effect/http-api"
++import { HttpServerResponse } from "effect/http"
++import { Api } from "../api"
++
++export const ChatHandler = HttpApiBuilder.group(Api, "server.openai", (handlers) =>
++  Effect.gen(function* () {
++    const global = yield* Global.Service
++    const locations = yield* LocationServiceMap.Service
++    const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))
++
++    const completions = Effect.fn("server.openai.chat.completions")(
++      function* (request: { readonly payload: OpenAIChat.Body }) {
++        const chat = yield* OpenAIChat.Service
++        const result = yield* chat.completions(request.payload)
++        if (result.frames !== undefined) {
++          return HttpServerResponse.stream(result.frames, {
++            headers: {
++              "content-type": "text/event-stream; charset=utf-8",
++              "cache-control": "no-cache",
++              connection: "keep-alive",
++            },
++          })
++        }
++        return HttpServerResponse.jsonUnsafe(result.body ?? {}, { status: result.status })
++      },
++      Effect.provide(services),
++    )
++
++    return handlers.handle("chat.completions", completions)
++  }),
++)

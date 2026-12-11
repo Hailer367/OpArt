@@ -36,10 +36,14 @@ const ROTATE_RETRIES = Number(process.env.SIDECAR_ROTATE_RETRIES ?? 2)
 const EGRESS_PROXY =
   process.env.SIDECAR_EGRESS_PROXY ?? process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.HTTP_PROXY ?? process.env.http_proxy
 
+const requestURL = (input: RequestInfo | URL): string =>
+  typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+const isLocal = (input: RequestInfo | URL) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/.test(requestURL(input))
 const egressFetch: typeof fetch =
   EGRESS_PROXY === undefined || EGRESS_PROXY === ""
     ? fetch
-    : ((input, init) => fetch(input, { ...init, proxy: EGRESS_PROXY } as RequestInit)) as typeof fetch
+    : ((input, init) =>
+        fetch(input, isLocal(input) ? init : ({ ...init, proxy: EGRESS_PROXY } as RequestInit))) as typeof fetch
 
 /**
  * Empty-answer recovery: a reasoning model can spend a whole turn thinking and
@@ -63,6 +67,20 @@ const recoveryEffort = (model: unknown): string | undefined => {
 }
 
 const provider = opencode({ apiKey: API_KEY, baseURL: GATEWAY })
+
+/**
+ * When OPENCODE_SERVER_URL is set, model resolution, credentials and the free
+ * tier are opencode's: the request is forwarded to the server's
+ * OpenAI-compatible endpoint and this process is only a proxy. Without it the
+ * sidecar builds the provider itself from @opencode/ai.
+ */
+const OC_SERVER = process.env.OPENCODE_SERVER_URL?.replace(/\/+$/, "") ?? ""
+const OC_AUTH = process.env.OPENCODE_SERVER_AUTH ?? ""
+const ocHeaders = (): Record<string, string> => {
+  const headers: Record<string, string> = { "content-type": "application/json" }
+  if (OC_AUTH !== "") headers.authorization = OC_AUTH.startsWith("Basic ") ? OC_AUTH : `Basic ${btoa(OC_AUTH)}`
+  return headers
+}
 const ai = AI.make({ fetch: egressFetch })
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
@@ -275,8 +293,72 @@ const complete = async (body: OpenAIChatRequest): Promise<Response> => {
   })
 }
 
+/**
+ * Forward a chat request to the patched OpenCode server, which owns model
+ * resolution, credentials and the free tier. On a limit answer the exit IP is
+ * rotated through OP and the request is retried once the route is fresh.
+ */
+const proxyChat = async (body: OpenAIChatRequest, retries = ROTATE_RETRIES): Promise<Response> => {
+  const response = await egressFetch(`${OC_SERVER}/api/experimental/openai/chat/completions`, {
+    method: "POST",
+    headers: ocHeaders(),
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    const text = await response.text()
+    const kind = classifyLimit(response.status, text)
+    if (retries > 0 && kind !== undefined && kind !== "noop") {
+      const rotation = await rotateEgress(kind, text)
+      if (rotation.rotated) return proxyChat(body, retries - 1)
+    }
+    return new Response(text, { status: response.status, headers: { "content-type": "application/json" } })
+  }
+  if (body.stream !== true) {
+    return new Response(await response.text(), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  return new Response(response.body, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    },
+  })
+}
+
 /** The live model list of the gateway, so a changing free catalog needs no redeploy. */
 const models = async (): Promise<Response> => {
+  if (OC_SERVER !== "") {
+    try {
+      const response = await egressFetch(`${OC_SERVER}/api/model`, {
+        headers: ocHeaders(),
+        signal: AbortSignal.timeout(20_000),
+      })
+      const text = await response.text()
+      if (!response.ok) {
+        return new Response(text, { status: response.status, headers: { "content-type": "application/json" } })
+      }
+      const payload = JSON.parse(text) as { data?: Array<Record<string, any>> }
+      const seen = new Set<string>()
+      const data: Array<Record<string, unknown>> = []
+      for (const item of payload.data ?? []) {
+        const id = String(item.modelID ?? item.id ?? "")
+        if (id === "" || seen.has(id)) continue
+        seen.add(id)
+        data.push({
+          id,
+          object: "model",
+          created: 0,
+          owned_by: String(item.providerID ?? "opencode"),
+          name: item.name ?? id,
+          ...(item.cost === undefined ? {} : { cost: item.cost }),
+        })
+      }
+      return Response.json({ object: "list", data })
+    } catch (error) {
+      return Response.json({ error: { message: `model list unavailable: ${errorMessage(error)}` } }, { status: 502 })
+    }
+  }
   try {
     const response = await egressFetch(`${GATEWAY}/models`, {
       headers: { authorization: `Bearer ${API_KEY}`, accept: "application/json" },
@@ -315,6 +397,7 @@ const server = Bun.serve({
         return badRequest("model and messages are required")
       }
       try {
+        if (OC_SERVER !== "") return await proxyChat(body)
         return body.stream ? streaming(body) : await complete(body)
       } catch (error) {
         if (error instanceof BadRequest) return badRequest(error.message)

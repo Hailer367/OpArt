@@ -21,8 +21,18 @@ TG_TOKEN=""; TG_CHAT_ID=""; ADMIN_PASSWORD=""; MODEL="glm-5-free"
 ARTEX_PORT=8787; SIDECAR_PORT=4095; PG_PORT=55432; SHARE_TEXT=1
 # Optional override; empty = read the proxy of the current OP route.
 SIDECAR_EGRESS_PROXY=""
+# sidecar = @opencode/ai in the sidecar; opencode = the patched OpenCode server
+# resolves models and credentials (the sidecar then only proxies).
+MODEL_SOURCE=sidecar
+OPENCODE_SERVER_PORT=4096
+OPENCODE_SERVER_PASSWORD=""
 # Relay of `./start share` (agent access to this machine for debugging).
 SHARE_URL=""; SHARE_SECRET=""
+# Where models come from: "sidecar" (@opencode/ai directly) or "opencode"
+# (the patched OpenCode server owns model resolution, credentials and the free
+# tier; the sidecar then only forwards to it).
+MODEL_SOURCE=sidecar
+OPENCODE_SERVER_PORT=4096; OPENCODE_SERVER_PASSWORD=""
 # 1 = pass -dev-insecure-no-isolation when ARTEX cannot drop privileges
 # (non-root). The Docker sandbox runner still isolates tool execution; this
 # only affects the panel process. Set to 0 when running ARTEX as root.
@@ -49,6 +59,9 @@ save_config() {
     printf 'SHARE_URL=%q\n' "$SHARE_URL"
     printf 'SHARE_SECRET=%q\n' "$SHARE_SECRET"
     printf 'SIDECAR_EGRESS_PROXY=%q\n' "$SIDECAR_EGRESS_PROXY"
+    printf 'MODEL_SOURCE=%q\n' "$MODEL_SOURCE"
+    printf 'OPENCODE_SERVER_PORT=%q\n' "$OPENCODE_SERVER_PORT"
+    printf 'OPENCODE_SERVER_PASSWORD=%q\n' "$OPENCODE_SERVER_PASSWORD"
   } > "$CONFIG"
   chmod 600 "$CONFIG"
 }
@@ -57,16 +70,16 @@ ensure_dirs() { mkdir -p "$RUN" "$LOGS" "$DATA" "$BIN"; }
 
 # The upstream checkouts are not committed; a new device fetches them once.
 # ARTEX also carries OpArt's patch (the /model Telegram buttons).
-artex_patched() {
-  local patch="$DIR/patches/artex-opart.patch"
+patched() {
+  local patch="$DIR/patches/$1" repo="$DIR/repos/$2"
   [ -f "$patch" ] || return 0
-  [ -d "$DIR/repos/ARTEX" ] || return 1
-  git -C "$DIR/repos/ARTEX" apply --reverse --check "$patch" >/dev/null 2>&1
+  [ -d "$repo" ] || return 1
+  git -C "$repo" apply --reverse --check "$patch" >/dev/null 2>&1
 }
 ensure_repos() {
   local need=0 r
   for r in ARTEX opencode OP; do [ -d "$DIR/repos/$r" ] || need=1; done
-  if [ "$need" = 0 ] && ! artex_patched; then need=1; fi
+  if [ "$need" = 0 ] && { ! patched artex-opart.patch ARTEX || ! patched opencode-opart.patch opencode; }; then need=1; fi
   if [ "$need" = 1 ]; then
     say "fetching the repositories / applying the ARTEX patch ..."
     "$DIR/scripts/bootstrap.sh" || fail "could not fetch the repositories (see the output above)"
@@ -144,6 +157,8 @@ sidecar_up() {
     cd "$DIR" || exit 1
     SIDECAR_PORT="$SIDECAR_PORT" SIDECAR_HOST=127.0.0.1 \
     SIDECAR_EGRESS_PROXY="$proxy" \
+    OPENCODE_SERVER_URL="$([ "$MODEL_SOURCE" = "opencode" ] && echo "http://127.0.0.1:$OPENCODE_SERVER_PORT" || echo "")" \
+    OPENCODE_SERVER_AUTH="$([ "$MODEL_SOURCE" = "opencode" ] && echo "opencode:$OPENCODE_SERVER_PASSWORD" || echo "")" \
     OP_ROTATE_CMD="bash $DIR/repos/OP/start rotate" \
     nohup bun run "$DIR/sidecar/src/index.ts" >> "$LOGS/sidecar.log" 2>&1 &
     echo $! > "$RUN/sidecar.pid"
@@ -157,6 +172,42 @@ sidecar_down() {
     say "stopping sidecar ..."
     kill "$(cat "$RUN/sidecar.pid")" 2>/dev/null
     rm -f "$RUN/sidecar.pid"
+  fi
+}
+
+# ------------------------------------------------------------------ opencode model server
+# With MODEL_SOURCE=opencode, the patched OpenCode server owns model
+# resolution, credentials and the free tier; the sidecar only proxies to it.
+ocserver_up() {
+  ensure_dirs
+  [ "$MODEL_SOURCE" = "opencode" ] || return 0
+  if [ -f "$RUN/ocserver.pid" ] && pid_alive "$RUN/ocserver.pid"; then say "opencode model server already running"; return 0; fi
+  if port_open "$OPENCODE_SERVER_PORT"; then say "opencode model server already listening on :$OPENCODE_SERVER_PORT"; return 0; fi
+  if [ -z "$OPENCODE_SERVER_PASSWORD" ]; then
+    OPENCODE_SERVER_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)
+    save_config
+  fi
+  say "starting the opencode model server on 127.0.0.1:$OPENCODE_SERVER_PORT ..."
+  (
+    cd "$DIR/repos/opencode" || exit 1
+    [ -d node_modules ] || bun install
+    OPENCODE_PASSWORD="$OPENCODE_SERVER_PASSWORD" \
+    OPENCODE_MODELS_PATH="$DIR/repos/opencode/packages/core/src/models-dev/snapshot.txt" \
+    nohup bun run --cwd packages/cli src/index.ts serve --hostname 127.0.0.1 --port "$OPENCODE_SERVER_PORT" >> "$LOGS/ocserver.log" 2>&1 &
+    echo $! > "$RUN/ocserver.pid"
+  )
+  local i
+  for i in $(seq 1 60); do
+    port_open "$OPENCODE_SERVER_PORT" && return 0
+    sleep 1
+  done
+  warn "opencode model server did not open :$OPENCODE_SERVER_PORT (see logs/ocserver.log)"
+}
+ocserver_down() {
+  if pid_alive "$RUN/ocserver.pid"; then
+    say "stopping opencode model server ..."
+    kill "$(cat "$RUN/ocserver.pid")" 2>/dev/null
+    rm -f "$RUN/ocserver.pid"
   fi
 }
 
@@ -192,6 +243,39 @@ artex_up() {
     sleep 1
   done
   fail "ARTEX did not answer on :$ARTEX_PORT (see logs/artex.log)"
+}
+
+# ocserver runs the OpenCode server from the local checkout when MODEL_SOURCE
+# is "opencode": it owns model resolution, credentials and the free tier.
+ocserver_up() {
+  ensure_dirs
+  [ "$MODEL_SOURCE" = "opencode" ] || return 0
+  if [ -f "$RUN/ocserver.pid" ] && pid_alive "$RUN/ocserver.pid"; then say "opencode model server already running"; return 0; fi
+  if port_open "$OPENCODE_SERVER_PORT"; then say "opencode model server already listening on :$OPENCODE_SERVER_PORT"; return 0; fi
+  [ -n "$OPENCODE_SERVER_PASSWORD" ] || { OPENCODE_SERVER_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24); save_config; }
+  say "starting the opencode model server on 127.0.0.1:$OPENCODE_SERVER_PORT ..."
+  (
+    cd "$DIR/repos/opencode" || exit 1
+    [ -d node_modules ] || bun install
+    OPENCODE_PASSWORD="$OPENCODE_SERVER_PASSWORD" \
+    OPENCODE_MODELS_PATH="$DIR/repos/opencode/packages/core/src/models-dev/snapshot.txt" \
+    nohup bun run --cwd packages/cli src/index.ts serve --hostname 127.0.0.1 --port "$OPENCODE_SERVER_PORT" >> "$LOGS/ocserver.log" 2>&1 &
+    echo $! > "$RUN/ocserver.pid"
+  )
+  local i
+  for i in $(seq 1 90); do
+    port_open "$OPENCODE_SERVER_PORT" && return 0
+    sleep 1
+  done
+  warn "opencode model server did not open :$OPENCODE_SERVER_PORT (see logs/ocserver.log)"
+}
+
+ocserver_down() {
+  if pid_alive "$RUN/ocserver.pid"; then
+    say "stopping opencode model server ..."
+    kill "$(cat "$RUN/ocserver.pid")" 2>/dev/null
+    rm -f "$RUN/ocserver.pid"
+  fi
 }
 
 artex_down() {
@@ -285,6 +369,7 @@ cmd_up() {
   if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then prompt_telegram; fi
   if [ -z "$ADMIN_PASSWORD" ]; then ADMIN_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24); save_config; fi
   pg_up
+  opencode_server_up
   sidecar_up
   artex_up
   local token; token=$(api_token)
@@ -297,7 +382,7 @@ cmd_up() {
   say "Telegram: send /help to your bot."
 }
 
-cmd_down() { artex_down; sidecar_down; pg_down; say "stopped."; }
+cmd_down() { artex_down; sidecar_down; opencode_server_down; pg_down; say "stopped."; }
 
 cmd_status() {
   load_config
@@ -369,7 +454,7 @@ menu() {
   while :; do
     load_config
     printf '\n=== ARTEX + OpenCode + OP ===\n'
-    printf ' 1) Start everything\n 2) Telegram bot settings\n 3) Model (%s)\n 4) Status\n 5) Stop everything\n 6) Logs\n 7) Rotate egress (OP)\n 8) Share this machine with the agent\n 0) Quit\n' "$MODEL"
+    printf ' 1) Start everything\n 2) Telegram bot settings\n 3) Model (%s)\n 4) Status\n 5) Stop everything\n 6) Logs\n 7) Rotate egress (OP)\n 8) Share this machine with the agent\n 9) Model source (%s)\n 0) Quit\n' "$MODEL" "$MODEL_SOURCE"
     read -r -p '> ' choice || return 0
     case "$choice" in
       1) cmd_up ;;
@@ -380,6 +465,7 @@ menu() {
       6) read -r -p 'which log? [artex] ' which; cmd_logs "${which:-artex}" ;;
       7) cmd_rotate ;;
       8) cmd_share "" "" ;;
+      9) if [ "$MODEL_SOURCE" = "opencode" ]; then MODEL_SOURCE=sidecar; else MODEL_SOURCE=opencode; fi; save_config; say "model source: $MODEL_SOURCE (restart to apply)" ;;
       0|q|quit) return 0 ;;
       *) say "unknown choice" ;;
     esac
