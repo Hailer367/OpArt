@@ -100,7 +100,9 @@ Telegram.
 tap one and it becomes the model of the chat's active profile (the profile is
 updated and cached providers are rebuilt). `/model <id> [model]` is the text
 form: switch the selected task's active profile, or change a profile's model.
-`/task <id>` selects the task the chat works on.
+`/new <goal>` creates a task from the chat, selects it and pauses it, so plain
+messages reach its main agent until `/resume`. `/task <id>` selects an
+existing task.
 
 ## OP rotation
 

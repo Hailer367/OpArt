@@ -163,7 +163,7 @@ index 0f99ec8..b3394c8 100644
  		cancelSend()
  	}
 diff --git a/server/chatbridge_commands.go b/server/chatbridge_commands.go
-index ed5986d..9eef4c5 100644
+index ed5986d..b07b417 100644
 --- a/server/chatbridge_commands.go
 +++ b/server/chatbridge_commands.go
 @@ -2,9 +2,13 @@ package server
@@ -180,7 +180,12 @@ index ed5986d..9eef4c5 100644
  	"strconv"
  	"strings"
  	"time"
-@@ -50,8 +54,9 @@ func (s *Server) chatBridgeHandlers(kind string) chatBridgeHandlerSet {
+@@ -46,12 +50,14 @@ const (
+ func (s *Server) chatBridgeHandlers(kind string) chatBridgeHandlerSet {
+ 	cmds := append(defaultChatBridgeCommands(kind),
+ 		chatbridge.Command{Name: "tasks", Summary: "list recent tasks", Run: s.bridgeTasks},
++		chatbridge.Command{Name: "new", Usage: "<goal>", Summary: "create a task, select it and chat with it here", Run: s.bridgeNew},
+ 		chatbridge.Command{Name: "task", Usage: "[id]", Summary: "select the task this chat works on, or show it", Run: s.bridgeTask},
  		chatbridge.Command{Name: "pause", Usage: "[id]", Summary: "pause the task", Run: s.bridgePause},
  		chatbridge.Command{Name: "resume", Usage: "[id]", Summary: "resume the task", Run: s.bridgeResume},
  		chatbridge.Command{Name: "findings", Usage: "[id]", Summary: "the task's findings, most severe first", Run: s.bridgeFindings},
@@ -191,7 +196,7 @@ index ed5986d..9eef4c5 100644
  }
  
  const bridgeNoTaskReply = "No task selected. Send /tasks to see the tasks, then /task <id>. After that, messages without a slash go to that task's main agent."
-@@ -378,3 +383,233 @@ func bridgeSeverityLine(c db.FindingSeverityCounts, compact bool) string {
+@@ -378,3 +384,260 @@ func bridgeSeverityLine(c db.FindingSeverityCounts, compact bool) string {
  }
  
  func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -424,4 +429,31 @@ index ed5986d..9eef4c5 100644
 +	}
 +	log.Printf("%s model of profile %d set from chat %s: %q -> %q", tag, profile.ID, req.ChatID, previous, modelID)
 +	return chatbridge.CallbackReply{Toast: "Model: " + modelID, Edit: fmt.Sprintf("Model set to %s (profile %s).", modelID, profile.Name)}
++}
++
++// bridgeNew creates a task from the chat, selects it here and pauses it. The
++// task is then a conversation channel: plain messages reach its main agent,
++// and /resume lets the planner/worker engine work on the goal.
++func (s *Server) bridgeNew(ctx context.Context, req chatbridge.Request) string {
++	goal := strings.TrimSpace(req.Args)
++	if goal == "" {
++		return "Usage: /new <goal>. It creates a task, selects it here and pauses it, so messages without a slash go to its main agent."
++	}
++	var profileID *int64
++	if p := s.bridgeModelProfile(ctx, req); p != nil {
++		id := p.ID
++		profileID = &id
++	}
++	t, err := s.m.CreateTask(goal, goal, profileID, 0, 0)
++	if err != nil {
++		return "Could not create the task: " + err.Error()
++	}
++	s.engine.Pause(t.ID, agent.AbortPausedByUser)
++	id, _ := strconv.ParseInt(t.ID, 10, 64)
++	if err := s.m.PG().SetChatBridgeTask(ctx, req.Kind, req.ChatID, req.ChatType, id); err != nil {
++		log.Printf("%s select new task %s in chat %s: %v", chatBridgeLogTag(req.Kind), t.ID, req.ChatID, err)
++		return fmt.Sprintf("Created task #%s, but could not select it here: %v", t.ID, err)
++	}
++	log.Printf("%s chat %s created and selected task %s (user %s)", chatBridgeLogTag(req.Kind), req.ChatID, t.ID, req.UserID)
++	return fmt.Sprintf("Created and selected task #%s (paused). Send messages here to talk to its main agent; /resume starts the exploration of the goal.", t.ID)
 +}

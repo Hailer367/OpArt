@@ -25,6 +25,9 @@ if [ -f "$PATCH" ] && [ -d "$ARTEX" ]; then
     :
   elif git -C "$ARTEX" apply --check "$PATCH" >/dev/null 2>&1; then
     git -C "$ARTEX" apply "$PATCH" && echo "applied $(basename "$PATCH") to ARTEX"
+  elif [ -n "$(git -C "$ARTEX" status --porcelain)" ]; then
+    echo "warning: ARTEX has local changes and $PATCH does not apply cleanly." >&2
+    echo "         Reset it with: git -C \"$ARTEX\" checkout -- .   then rerun ./start" >&2
   else
     echo "warning: $PATCH does not apply to the current ARTEX checkout (upstream changed?)" >&2
   fi
