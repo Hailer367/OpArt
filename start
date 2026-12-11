@@ -129,7 +129,16 @@ sidecar_up() {
   if [ -z "$proxy" ] && [ -x "$DIR/repos/OP/start" ]; then
     proxy=$("$DIR/repos/OP/start" status 2>/dev/null | awk '/^ *proxy /{print $2; exit}')
   fi
-  [ -n "$proxy" ] && say "sidecar egress through $proxy (OP route)"
+  if [ -n "$proxy" ]; then
+    # A configured proxy that is not listening would make every request fail.
+    local pport="${proxy##*:}"
+    if port_open "$pport"; then
+      say "sidecar egress through $proxy (OP route)"
+    else
+      warn "OP proxy $proxy is not listening; the sidecar goes direct (run ./start rotate to bring OP up)"
+      proxy=""
+    fi
+  fi
   say "starting sidecar on 127.0.0.1:$SIDECAR_PORT ..."
   (
     cd "$DIR" || exit 1
