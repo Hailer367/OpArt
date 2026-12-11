@@ -18,8 +18,9 @@ clone OP       https://github.com/Hailer367/OP
 
 export PATH="$HOME/.bun/bin:$PATH"
 if ! command -v bun >/dev/null 2>&1; then
-  echo "bun is required: curl -fsSL https://bun.com/install | bash" >&2
-  exit 1
+  echo "bun not found: installing it ..."
+  curl -fsSL https://bun.com/install | bash
+  export PATH="$HOME/.bun/bin:$PATH"
 fi
 cd "$DIR" && bun install
 echo "repositories ready under $DIR/repos"

@@ -52,7 +52,7 @@ ensure_dirs() { mkdir -p "$RUN" "$LOGS" "$DATA" "$BIN"; }
 ensure_repos() {
   if [ ! -d "$DIR/repos/ARTEX" ] || [ ! -d "$DIR/repos/opencode" ] || [ ! -d "$DIR/repos/OP" ]; then
     say "first run: fetching the repositories ..."
-    "$DIR/scripts/bootstrap.sh"
+    "$DIR/scripts/bootstrap.sh" || fail "could not fetch the repositories (see the output above)"
   fi
 }
 
