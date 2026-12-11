@@ -39,7 +39,11 @@ Bun.serve({
   async fetch(request) {
     const url = new URL(request.url)
     if (url.pathname === "/health") return json({ ok: true })
-    if (!authorized(request)) return json({ error: "unauthorized" }, 401)
+    if (!authorized(request)) {
+      console.error(`[relay] ${request.method} ${url.pathname} unauthorized`)
+      return json({ error: "unauthorized" }, 401)
+    }
+    console.error(`[relay] ${request.method} ${url.pathname}`)
 
     if (request.method === "POST" && url.pathname === "/command") {
       const body = (await request.json().catch(() => ({}))) as { command?: unknown }
@@ -53,11 +57,23 @@ Bun.serve({
     if (request.method === "GET" && url.pathname === "/poll") {
       if (queue.length > 0) return json(queue.shift())
       const item = await new Promise<Command | null>((resolve) => {
-        const timer = setTimeout(() => resolve(null), 50_000)
-        waiters.push((value) => {
+        let settled = false
+        const waiter = (value: Command) => {
+          if (settled) return
+          settled = true
           clearTimeout(timer)
           resolve(value)
-        })
+        }
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          // A timed-out waiter must leave the list, or the next command is
+          // handed to it and lost.
+          const index = waiters.indexOf(waiter)
+          if (index >= 0) waiters.splice(index, 1)
+          resolve(null)
+        }, 50_000)
+        waiters.push(waiter)
       })
       return item === null ? new Response(null, { status: 204 }) : json(item)
     }

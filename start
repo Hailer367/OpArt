@@ -19,6 +19,8 @@ CONFIG=${STACK_CONFIG:-$DIR/config}
 
 TG_TOKEN=""; TG_CHAT_ID=""; ADMIN_PASSWORD=""; MODEL="glm-5-free"
 ARTEX_PORT=8787; SIDECAR_PORT=4095; PG_PORT=55432; SHARE_TEXT=1
+# Optional override; empty = read the proxy of the current OP route.
+SIDECAR_EGRESS_PROXY=""
 # Relay of `./start share` (agent access to this machine for debugging).
 SHARE_URL=""; SHARE_SECRET=""
 # 1 = pass -dev-insecure-no-isolation when ARTEX cannot drop privileges
@@ -46,6 +48,7 @@ save_config() {
     printf 'ARTEX_UNISOLATED=%q\n' "$ARTEX_UNISOLATED"
     printf 'SHARE_URL=%q\n' "$SHARE_URL"
     printf 'SHARE_SECRET=%q\n' "$SHARE_SECRET"
+    printf 'SIDECAR_EGRESS_PROXY=%q\n' "$SIDECAR_EGRESS_PROXY"
   } > "$CONFIG"
   chmod 600 "$CONFIG"
 }
@@ -120,10 +123,18 @@ sidecar_up() {
   if [ -f "$RUN/sidecar.pid" ] && pid_alive "$RUN/sidecar.pid"; then say "sidecar already running"; return 0; fi
   if port_open "$SIDECAR_PORT"; then say "sidecar already listening on :$SIDECAR_PORT (not started by this script)"; return 0; fi
   [ -d "$DIR/node_modules" ] || ( cd "$DIR" && bun install --frozen-lockfile )
+  # OP rotates the exit IP behind its proxy; requests that bypass the proxy keep
+  # the old IP. Follow the current route unless the operator pinned one.
+  local proxy="${SIDECAR_EGRESS_PROXY:-}"
+  if [ -z "$proxy" ] && [ -x "$DIR/repos/OP/start" ]; then
+    proxy=$("$DIR/repos/OP/start" status 2>/dev/null | awk '/^ *proxy /{print $2; exit}')
+  fi
+  [ -n "$proxy" ] && say "sidecar egress through $proxy (OP route)"
   say "starting sidecar on 127.0.0.1:$SIDECAR_PORT ..."
   (
     cd "$DIR" || exit 1
     SIDECAR_PORT="$SIDECAR_PORT" SIDECAR_HOST=127.0.0.1 \
+    SIDECAR_EGRESS_PROXY="$proxy" \
     OP_ROTATE_CMD="bash $DIR/repos/OP/start rotate" \
     nohup bun run "$DIR/sidecar/src/index.ts" >> "$LOGS/sidecar.log" 2>&1 &
     echo $! > "$RUN/sidecar.pid"
