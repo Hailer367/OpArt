@@ -457,3 +457,22 @@ index ed5986d..b07b417 100644
 +	log.Printf("%s chat %s created and selected task %s (user %s)", chatBridgeLogTag(req.Kind), req.ChatID, t.ID, req.UserID)
 +	return fmt.Sprintf("Created and selected task #%s (paused). Send messages here to talk to its main agent; /resume starts the exploration of the goal.", t.ID)
 +}
+diff --git a/server/server.go b/server/server.go
+index 298ac36..9452d5d 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -4831,6 +4831,14 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string,
+ 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
+ 			s.engine.BeginLLMCall(t.ID)
+ 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
++			if err == nil && strings.TrimSpace(out) == "" {
++				// A reasoning model can end a turn with no visible text (all output
++				// in the thinking channel, or a last tool call with nothing after
++				// it). Ask once more in plain terms so the operator gets an answer
++				// instead of silence, for every model.
++				const reminder = "[the turn ended without a text reply] Reply to the operator now in plain text: what you did and what they should do next. Do not call tools."
++				out, err = ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, reminder, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
++			}
+ 			s.engine.EndLLMCall(t.ID)
+ 			answer = out
+ 			if err != nil {
