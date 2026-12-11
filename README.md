@@ -123,6 +123,10 @@ passwordless sudo for WARP; without it, its tor/proxy/exec methods apply.
   answers 200 with it.
 - Free models are rate-limited per exit IP and change often; long ARTEX runs
   will rotate a lot. Pick models that advertise tool support.
+- Reasoning models can spend a whole turn thinking and return no visible
+  text. The sidecar detects that (no text, no tool call), retries once with a
+  lower reasoning effort and a nudge, and discards the empty attempt
+  (`SIDECAR_EMPTY_RETRY=0` disables it).
 - In the sandbox this stack was built in, every WARP exit IP was already
   burned, so a successful free completion could not be shown here. The model
   list, the 429 handling and the OP rotation were all verified.

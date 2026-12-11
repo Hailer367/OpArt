@@ -41,7 +41,28 @@ const egressFetch: typeof fetch =
     ? fetch
     : ((input, init) => fetch(input, { ...init, proxy: EGRESS_PROXY } as RequestInit)) as typeof fetch
 
-const provider = opencode({ apiKey: API_KEY })
+/**
+ * Empty-answer recovery: a reasoning model can spend a whole turn thinking and
+ * return no visible text and no tool call. When that happens the same request is
+ * sent once more with a lower reasoning effort and a nudge, and the first
+ * attempt's events are discarded so the client sees a single clean answer.
+ */
+const EMPTY_RETRY = (process.env.SIDECAR_EMPTY_RETRY ?? "1") !== "0"
+const EMPTY_NUDGE =
+  process.env.SIDECAR_EMPTY_RETRY_NUDGE ??
+  "The previous attempt produced no visible text. Reply now with a short plain-text answer. Do not call tools."
+
+const recoveryEffort = (model: unknown): string | undefined => {
+  const reasoning = (model as { capabilities?: { reasoning?: { supported?: boolean; effort?: ReadonlyArray<string> } } })?.capabilities?.reasoning
+  if (reasoning?.supported !== true) return undefined
+  const values = reasoning.effort ?? []
+  for (const candidate of ["none", "minimal", "low"]) {
+    if (values.includes(candidate)) return candidate
+  }
+  return values[0]
+}
+
+const provider = opencode({ apiKey: API_KEY, baseURL: GATEWAY })
 const ai = AI.make({ fetch: egressFetch })
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
@@ -55,47 +76,73 @@ const errorStatus = (error: unknown): number | undefined => {
 }
 
 /**
- * One model call, retried after an OP egress rotation when the provider
- * answers with a limit and nothing has been delivered to the client yet.
+ * One model call. A limit answer is retried after an OP egress rotation, and an
+ * answer with no visible text and no tool call is retried once with a lower
+ * reasoning effort and a nudge. Events of a discarded attempt are never sent.
  */
 const run = async (body: OpenAIChatRequest, onEvent: (event: Record<string, any>) => void): Promise<void> => {
   const { system, messages } = convertMessages(body.messages)
   const tools = convertTools(body.tools)
   const toolChoice = convertToolChoice(body.tool_choice)
-  const options = convertOptions(body)
+  const options = convertOptions(body) as Record<string, any>
   const model = provider.model(body.model)
-  let attempt = 0
+  const effort = recoveryEffort(model)
+  let rotations = 0
+  let recovery = false
   for (;;) {
-    let delivered = false
+    const request = {
+      model,
+      system: recovery ? [system, EMPTY_NUDGE].filter(Boolean).join("\n\n") : system,
+      messages,
+      tools,
+      ...(toolChoice === undefined ? {} : { toolChoice }),
+      ...options,
+      ...(recovery && effort !== undefined ? { native: { ...options.native, reasoningEffort: effort } } : {}),
+    }
+    const buffered: Array<Record<string, any>> = []
+    let forwarded = false
+    let sawText = false
+    let sawTool = false
+    let failure: unknown
+    const emit = (event: Record<string, any>) => {
+      if (forwarded) onEvent(event)
+      else buffered.push(event)
+    }
+    const flush = () => {
+      forwarded = true
+      for (const event of buffered) onEvent(event)
+      buffered.length = 0
+    }
     try {
-      const events = ai.stream({
-        model,
-        system,
-        messages,
-        tools,
-        ...(toolChoice === undefined ? {} : { toolChoice }),
-        ...options,
-      })
-      for await (const event of events) {
-        if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "finish") {
-          delivered = true
-        }
-        onEvent(event as unknown as Record<string, any>)
+      for await (const event of ai.stream(request)) {
+        const record = event as unknown as Record<string, any>
+        if (event.type === "text-delta") sawText = true
+        if (event.type === "tool-call") sawTool = true
+        emit(record)
+        if ((sawText || sawTool) && !forwarded) flush()
       }
-      return
     } catch (error) {
-      const status = errorStatus(error)
-      const message = errorMessage(error)
+      failure = error
+    }
+    if (failure === undefined && !sawText && !sawTool && !recovery && EMPTY_RETRY && effort !== undefined) {
+      recovery = true
+      continue
+    }
+    if (failure !== undefined && !sawText && !sawTool && rotations < ROTATE_RETRIES) {
+      const status = errorStatus(failure)
+      const message = errorMessage(failure)
       const kind = classifyLimit(status, message)
-      if (!delivered && attempt < ROTATE_RETRIES && kind !== undefined && kind !== "noop") {
+      if (kind !== undefined && kind !== "noop") {
         const rotation = await rotateEgress(kind, message)
         if (rotation.rotated) {
-          attempt++
+          rotations++
           continue
         }
       }
-      throw error
     }
+    if (!forwarded) flush()
+    if (failure !== undefined) throw failure
+    return
   }
 }
 
