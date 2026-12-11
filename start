@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# ARTEX + OpenCode + OP: start the whole stack with one command.
+#
+#   ./start            interactive menu (asks for the Telegram bot token and chat id)
+#   ./start up         start everything
+#   ./start down       stop everything
+#   ./start status     show what runs where
+#   ./start logs [artex|sidecar|postgres]
+#   ./start model [name]   show or set the model of the sidecar profile
+#   ./start telegram   change the bot token / chat id
+#   ./start rotate     rotate the exit IP through OP
+#
+# Settings live in ./config (KEY=VALUE, created by the menu).
+set -uo pipefail
+
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export PATH="$HOME/.bun/bin:$PATH"
+CONFIG=${STACK_CONFIG:-$DIR/config}
+
+TG_TOKEN=""; TG_CHAT_ID=""; ADMIN_PASSWORD=""; MODEL="glm-5-free"
+ARTEX_PORT=8787; SIDECAR_PORT=4095; PG_PORT=55432; SHARE_TEXT=1
+# 1 = pass -dev-insecure-no-isolation when ARTEX cannot drop privileges
+# (non-root). The Docker sandbox runner still isolates tool execution; this
+# only affects the panel process. Set to 0 when running ARTEX as root.
+ARTEX_UNISOLATED=1
+
+RUN="$DIR/run"; LOGS="$DIR/logs"; DATA="$DIR/data"; BIN="$DIR/bin"; PGDATA="$DIR/.pgdata"
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warn: %s\n' "$*" >&2; }
+fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+load_config() { [ -f "$CONFIG" ] && . "$CONFIG"; return 0; }
+save_config() {
+  {
+    printf 'TG_TOKEN=%q\n' "$TG_TOKEN"
+    printf 'TG_CHAT_ID=%q\n' "$TG_CHAT_ID"
+    printf 'ADMIN_PASSWORD=%q\n' "$ADMIN_PASSWORD"
+    printf 'MODEL=%q\n' "$MODEL"
+    printf 'ARTEX_PORT=%q\n' "$ARTEX_PORT"
+    printf 'SIDECAR_PORT=%q\n' "$SIDECAR_PORT"
+    printf 'PG_PORT=%q\n' "$PG_PORT"
+    printf 'SHARE_TEXT=%q\n' "$SHARE_TEXT"
+    printf 'ARTEX_UNISOLATED=%q\n' "$ARTEX_UNISOLATED"
+  } > "$CONFIG"
+  chmod 600 "$CONFIG"
+}
+
+ensure_dirs() { mkdir -p "$RUN" "$LOGS" "$DATA" "$BIN"; }
+
+# The upstream checkouts are not committed; a new device fetches them once.
+ensure_repos() {
+  if [ ! -d "$DIR/repos/ARTEX" ] || [ ! -d "$DIR/repos/opencode" ] || [ ! -d "$DIR/repos/OP" ]; then
+    say "first run: fetching the repositories ..."
+    "$DIR/scripts/bootstrap.sh"
+  fi
+}
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3>&-; }
+
+pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+pg_bin() {
+  if command -v pg_config >/dev/null 2>&1; then pg_config --bindir
+  else ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1; fi
+}
+
+# ------------------------------------------------------------------ postgres
+pg_up() {
+  ensure_dirs
+  local bin; bin=$(pg_bin)
+  [ -n "$bin" ] && [ -x "$bin/initdb" ] || fail "PostgreSQL server binaries not found (install postgresql)"
+  if [ ! -f "$PGDATA/PG_VERSION" ]; then
+    say "initializing PostgreSQL in .pgdata ..."
+    "$bin/initdb" -D "$PGDATA" -U artex -A trust --encoding=UTF8 --locale=C >/dev/null || fail "initdb failed"
+  fi
+  if "$bin/pg_ctl" -D "$PGDATA" status >/dev/null 2>&1; then
+    say "postgres already running"
+  else
+    say "starting PostgreSQL on 127.0.0.1:$PG_PORT ..."
+    "$bin/pg_ctl" -D "$PGDATA" -l "$LOGS/postgres.log" -o "-p $PG_PORT -h 127.0.0.1 -k $RUN" -w start >/dev/null || fail "postgres failed to start (see logs/postgres.log)"
+  fi
+  local i
+  for i in $(seq 1 30); do
+    "$bin/psql" -h 127.0.0.1 -p "$PG_PORT" -U artex -d postgres -tAc "SELECT 1" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if ! "$bin/psql" -h 127.0.0.1 -p "$PG_PORT" -U artex -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='artex'" 2>/dev/null | grep -q 1; then
+    "$bin/createdb" -h 127.0.0.1 -p "$PG_PORT" -U artex artex || fail "createdb failed"
+  fi
+  echo "$bin" > "$RUN/pg_bin"
+}
+
+pg_down() {
+  local bin; bin=$(cat "$RUN/pg_bin" 2>/dev/null || pg_bin)
+  [ -n "$bin" ] && "$bin/pg_ctl" -D "$PGDATA" status >/dev/null 2>&1 && {
+    say "stopping PostgreSQL ..."
+    "$bin/pg_ctl" -D "$PGDATA" -m fast -w stop >/dev/null
+  }
+  return 0
+}
+
+# ------------------------------------------------------------------ sidecar
+sidecar_up() {
+  ensure_dirs
+  if [ -f "$RUN/sidecar.pid" ] && pid_alive "$RUN/sidecar.pid"; then say "sidecar already running"; return 0; fi
+  if port_open "$SIDECAR_PORT"; then say "sidecar already listening on :$SIDECAR_PORT (not started by this script)"; return 0; fi
+  [ -d "$DIR/node_modules" ] || ( cd "$DIR" && bun install --frozen-lockfile )
+  say "starting sidecar on 127.0.0.1:$SIDECAR_PORT ..."
+  (
+    cd "$DIR" || exit 1
+    SIDECAR_PORT="$SIDECAR_PORT" SIDECAR_HOST=127.0.0.1 \
+    OP_ROTATE_CMD="bash $DIR/repos/OP/start rotate" \
+    nohup bun run "$DIR/sidecar/src/index.ts" >> "$LOGS/sidecar.log" 2>&1 &
+    echo $! > "$RUN/sidecar.pid"
+  )
+  sleep 2
+  port_open "$SIDECAR_PORT" || warn "sidecar did not open :$SIDECAR_PORT (see logs/sidecar.log)"
+}
+
+sidecar_down() {
+  if pid_alive "$RUN/sidecar.pid"; then
+    say "stopping sidecar ..."
+    kill "$(cat "$RUN/sidecar.pid")" 2>/dev/null
+    rm -f "$RUN/sidecar.pid"
+  fi
+}
+
+# ------------------------------------------------------------------ artex
+artex_build() {
+  local exe="$BIN/artex"
+  if [ -x "$exe" ] && [ -z "$(find "$DIR/repos/ARTEX" -name '*.go' -newer "$exe" -print -quit 2>/dev/null)" ]; then
+    return 0
+  fi
+  say "building ARTEX (first build can take a few minutes) ..."
+  ( cd "$DIR/repos/ARTEX" && go build -trimpath -o "$exe" ./cmd/artex ) || fail "ARTEX build failed"
+}
+
+artex_up() {
+  ensure_dirs
+  if [ -f "$RUN/artex.pid" ] && pid_alive "$RUN/artex.pid"; then say "ARTEX already running"; return 0; fi
+  if port_open "$ARTEX_PORT"; then say "ARTEX already listening on :$ARTEX_PORT (not started by this script)"; return 0; fi
+  artex_build
+  say "starting ARTEX on 127.0.0.1:$ARTEX_PORT ..."
+  local extra=()
+  if [ "$ARTEX_UNISOLATED" = "1" ] && [ "$(id -u)" -ne 0 ]; then
+    extra=(-dev-insecure-no-isolation)
+    warn "not root: starting the panel without its privilege-drop (development). Tool execution in the Docker runner stays isolated."
+  fi
+  ARTEX_PG_HOST=127.0.0.1 ARTEX_PG_PORT="$PG_PORT" ARTEX_PG_USER=artex ARTEX_PG_PASSWORD="" \
+  ARTEX_PG_DBNAME=artex ARTEX_PG_SSLMODE=disable \
+  ARTEX_LLM_PRIVATE_ENDPOINTS="127.0.0.1:$SIDECAR_PORT" \
+  nohup "$BIN/artex" -addr "127.0.0.1:$ARTEX_PORT" -data "$DATA" "${extra[@]}" >> "$LOGS/artex.log" 2>&1 &
+  echo $! > "$RUN/artex.pid"
+  local i
+  for i in $(seq 1 60); do
+    curl -sf "http://127.0.0.1:$ARTEX_PORT/api/auth/status" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  fail "ARTEX did not answer on :$ARTEX_PORT (see logs/artex.log)"
+}
+
+artex_down() {
+  if pid_alive "$RUN/artex.pid"; then
+    say "stopping ARTEX ..."
+    kill "$(cat "$RUN/artex.pid")" 2>/dev/null
+    rm -f "$RUN/artex.pid"
+  fi
+}
+
+# ------------------------------------------------------------------ API
+json_get() { python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get(sys.argv[1],""))' "$1"; }
+
+api_token() {
+  local base="http://127.0.0.1:$ARTEX_PORT" initialized token setup i
+  initialized=$(curl -s "$base/api/auth/status" | json_get initialized)
+  if [ "$initialized" != "True" ]; then
+    setup=""
+    for i in $(seq 1 30); do
+      setup=$(grep -o 'Setup token for the /setup page: .*' "$LOGS/artex.log" 2>/dev/null | tail -1 | sed 's/.*page: //' | tr -d '\r')
+      [ -n "$setup" ] && break
+      sleep 1
+    done
+    [ -n "$setup" ] || fail "no setup token in logs/artex.log"
+    token=$(curl -s -X POST "$base/api/auth/init" -H 'content-type: application/json' \
+      -d "{\"password\":\"$ADMIN_PASSWORD\",\"setup_token\":\"$setup\"}" | json_get token)
+  else
+    token=$(curl -s -X POST "$base/api/auth/login" -H 'content-type: application/json' \
+      -d "{\"username\":\"artex\",\"password\":\"$ADMIN_PASSWORD\"}" | json_get token)
+  fi
+  [ -n "$token" ] || fail "could not authenticate to ARTEX"
+  printf '%s' "$token"
+}
+
+ensure_llm() {
+  local base="http://127.0.0.1:$ARTEX_PORT" token=$1 current current_model current_base
+  current=$(curl -s -H "Authorization: Bearer $token" "$base/api/llm")
+  current_model=$(printf '%s' "$current" | json_get model)
+  current_base=$(printf '%s' "$current" | json_get base_url)
+  if [ "$current_base" = "http://127.0.0.1:$SIDECAR_PORT/v1" ] && [ "$current_model" = "$MODEL" ]; then
+    say "LLM profile already points at the sidecar ($MODEL)"
+    return 0
+  fi
+  say "registering the sidecar as the active LLM profile ($MODEL) ..."
+  local reply
+  reply=$(curl -s -X POST "$base/api/llm" -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+    -d "{\"provider\":\"openai\",\"model\":\"$MODEL\",\"base_url\":\"http://127.0.0.1:$SIDECAR_PORT/v1\",\"api_key\":\"public\"}")
+  case "$reply" in *'"error"'*) warn "ARTEX refused the LLM profile: $reply" ;; esac
+}
+
+ensure_telegram() {
+  [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ] || { warn "Telegram token/chat id not set; skipping the bot"; return 0; }
+  local base="http://127.0.0.1:$ARTEX_PORT" token=$1 body
+  body=$(python3 - "$TG_TOKEN" "$TG_CHAT_ID" "$SHARE_TEXT" <<'PY'
+import json,sys
+token, chats, share = sys.argv[1], sys.argv[2], sys.argv[3]
+print(json.dumps({"enabled": True, "config": {"bot_token": token},
+                  "allowed_chats": [c for c in chats.split(",") if c],
+                  "allowed_users": [], "share_text": share == "1"}))
+PY
+)
+  say "configuring the Telegram bridge ..."
+  local reply
+  reply=$(curl -s -X PUT "$base/api/chat-bridges/telegram" -H "Authorization: Bearer $token" \
+    -H 'content-type: application/json' -d "$body")
+  case "$reply" in *'"error"'*) warn "ARTEX refused the Telegram settings: $reply" ;; esac
+}
+
+# ------------------------------------------------------------------ commands
+prompt_telegram() {
+  local v
+  read -r -p "Telegram bot token${TG_TOKEN:+ [$TG_TOKEN]}: " v; [ -n "$v" ] && TG_TOKEN=$v
+  read -r -p "Telegram chat id${TG_CHAT_ID:+ [$TG_CHAT_ID]}: " v; [ -n "$v" ] && TG_CHAT_ID=$v
+  save_config
+}
+
+prompt_model() {
+  local v
+  if port_open "$SIDECAR_PORT"; then
+    say "models the sidecar offers (head):"
+    curl -s "http://127.0.0.1:$SIDECAR_PORT/v1/models" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(", ".join(m["id"] for m in d.get("data",[])[:25]))' 2>/dev/null
+  fi
+  read -r -p "model [$MODEL]: " v; [ -n "$v" ] && MODEL=$v
+  save_config
+}
+
+cmd_up() {
+  load_config
+  ensure_dirs
+  ensure_repos
+  if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then prompt_telegram; fi
+  if [ -z "$ADMIN_PASSWORD" ]; then ADMIN_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24); save_config; fi
+  pg_up
+  sidecar_up
+  artex_up
+  local token; token=$(api_token)
+  ensure_llm "$token"
+  ensure_telegram "$token"
+  say ""
+  say "ARTEX   http://127.0.0.1:$ARTEX_PORT  (API; the web UI needs the frontend build)"
+  say "sidecar http://127.0.0.1:$SIDECAR_PORT  (model: $MODEL)"
+  say "admin password: $ADMIN_PASSWORD  (stored in ./config)"
+  say "Telegram: send /help to your bot."
+}
+
+cmd_down() { artex_down; sidecar_down; pg_down; say "stopped."; }
+
+cmd_status() {
+  load_config
+  local running="no"
+  port_open "$ARTEX_PORT" && running="yes"
+  say "ARTEX    :$ARTEX_PORT   running: $running"
+  running="no"; port_open "$SIDECAR_PORT" && running="yes"
+  say "sidecar  :$SIDECAR_PORT   running: $running   model: $MODEL"
+  running="no"; port_open "$PG_PORT" && running="yes"
+  say "postgres :$PG_PORT   running: $running"
+  say "logs: $LOGS"
+}
+
+cmd_logs() {
+  case "${1:-artex}" in
+    artex)    tail -n 80 "$LOGS/artex.log" 2>/dev/null ;;
+    sidecar)  tail -n 80 "$LOGS/sidecar.log" 2>/dev/null ;;
+    postgres) tail -n 80 "$LOGS/postgres.log" 2>/dev/null ;;
+    *) say "usage: ./start logs [artex|sidecar|postgres]" ;;
+  esac
+}
+
+cmd_rotate() { "$DIR/repos/OP/start" rotate; }
+
+menu() {
+  local choice
+  while :; do
+    load_config
+    printf '\n=== ARTEX + OpenCode + OP ===\n'
+    printf ' 1) Start everything\n 2) Telegram bot settings\n 3) Model (%s)\n 4) Status\n 5) Stop everything\n 6) Logs\n 7) Rotate egress (OP)\n 0) Quit\n' "$MODEL"
+    read -r -p '> ' choice || return 0
+    case "$choice" in
+      1) cmd_up ;;
+      2) prompt_telegram ;;
+      3) prompt_model ;;
+      4) cmd_status ;;
+      5) cmd_down ;;
+      6) read -r -p 'which log? [artex] ' which; cmd_logs "${which:-artex}" ;;
+      7) cmd_rotate ;;
+      0|q|quit) return 0 ;;
+      *) say "unknown choice" ;;
+    esac
+  done
+}
+
+load_config
+case "${1:-menu}" in
+  menu)      menu ;;
+  up|start)  cmd_up ;;
+  down|stop) cmd_down ;;
+  status)    cmd_status ;;
+  logs)      shift; cmd_logs "${1:-artex}" ;;
+  telegram)  load_config; prompt_telegram ;;
+  model)     load_config; if [ -n "${2:-}" ]; then MODEL=$2; save_config; say "model set to $MODEL (restart the sidecar if it is running)"; else prompt_model; fi ;;
+  rotate)    cmd_rotate ;;
+  *) say "usage: ./start [up|down|status|logs|telegram|model [name]|rotate|menu]" ;;
+esac
