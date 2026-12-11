@@ -1,0 +1,427 @@
+diff --git a/chatbridge/router.go b/chatbridge/router.go
+index d2460d8..2ef490f 100644
+--- a/chatbridge/router.go
++++ b/chatbridge/router.go
+@@ -63,12 +63,22 @@ type CallbackReply struct {
+ // sends nothing.
+ type CommandFunc func(ctx context.Context, req Request) string
+ 
++// Reply is a command answer: text, and optional rows of buttons. A button's
++// Data comes back to the Callback handler as Request.Args.
++type Reply struct {
++	Text    string
++	Buttons [][]Button
++}
++
+ // Command is one entry of the command table.
+ type Command struct {
+ 	Name    string // without the slash, lower case
+ 	Usage   string // argument hint shown by /help, for example "<id>"
+ 	Summary string // one line shown by /help
+ 	Run     CommandFunc
++	// Buttons, when set, replaces Run: the answer is a message with inline
++	// buttons instead of plain text.
++	Buttons func(ctx context.Context, req Request) Reply
+ }
+ 
+ // Decision is what the Router did with an update, for logging and tests.
+@@ -119,51 +129,63 @@ type Router struct {
+ 	refused map[string]bool
+ }
+ 
+-// Route decides what to do with an update and returns the reply to send
+-// (possibly empty).
++// Route decides what to do with an update and returns the reply text
++// (possibly empty). It is RouteReply without the buttons.
+ func (r *Router) Route(ctx context.Context, kind string, acc Access, u Update) (Decision, string) {
++	decision, reply := r.RouteReply(ctx, kind, acc, u)
++	return decision, reply.Text
++}
++
++// RouteReply decides what to do with an update and returns the reply to send,
++// which may carry buttons (possibly empty).
++func (r *Router) RouteReply(ctx context.Context, kind string, acc Access, u Update) (Decision, Reply) {
+ 	if u.FromBot || strings.TrimSpace(u.Text) == "" {
+-		return DecisionIgnored, ""
++		return DecisionIgnored, Reply{}
+ 	}
+ 	now := time.Now
+ 	if r.Now != nil {
+ 		now = r.Now
+ 	}
+ 	if !u.Date.IsZero() && now().Sub(u.Date) > MaxUpdateAge {
+-		return DecisionStale, ""
++		return DecisionStale, Reply{}
+ 	}
+ 	if !contains(acc.Chats, u.ChatID) {
+-		return r.refuse(u.ChatID, "This chat is not allowed to use this ARTEX bot. If it is yours, add chat ID "+u.ChatID+" to the allowlist in ARTEX (System → Chat bot).")
++		d, text := r.refuse(u.ChatID, "This chat is not allowed to use this ARTEX bot. If it is yours, add chat ID "+u.ChatID+" to the allowlist in ARTEX (System → Chat bot).")
++		return d, Reply{Text: text}
+ 	}
+ 	if u.ChatType != ChatTypePrivate && (u.UserID == "" || !contains(acc.Users, u.UserID)) {
+ 		// The chat is allowed but it is shared: serve only listed senders.
+ 		// Anonymous group admins and channel posts carry no user to check.
+ 		if u.UserID == "" {
+-			return DecisionIgnored, ""
++			return DecisionIgnored, Reply{}
+ 		}
+-		return r.refuse(u.ChatID+"/"+u.UserID, "You are not allowed to use this ARTEX bot in this group. If you should be, add user ID "+u.UserID+" to the allowed users in ARTEX (System → Chat bot).")
++		d, text := r.refuse(u.ChatID+"/"+u.UserID, "You are not allowed to use this ARTEX bot in this group. If you should be, add user ID "+u.UserID+" to the allowed users in ARTEX (System → Chat bot).")
++		return d, Reply{Text: text}
+ 	}
+ 
+ 	name, args, forOther := parseCommand(u.Text, r.BotUserName)
+ 	if forOther {
+-		return DecisionIgnored, ""
++		return DecisionIgnored, Reply{}
+ 	}
+ 	req := Request{Kind: kind, ChatID: u.ChatID, ChatType: u.ChatType, UserID: u.UserID, UserName: u.UserName, Command: name, Args: args}
+ 	if name == "" {
+ 		if r.Text == nil {
+-			return DecisionHandled, "Send /help to see what this bot can do."
++			return DecisionHandled, Reply{Text: "Send /help to see what this bot can do."}
+ 		}
+-		return DecisionHandled, r.Text(ctx, req)
++		return DecisionHandled, Reply{Text: r.Text(ctx, req)}
+ 	}
+ 	if name == "help" || name == "start" {
+-		return DecisionHandled, r.help()
++		return DecisionHandled, Reply{Text: r.help()}
+ 	}
+ 	for _, c := range r.Commands {
+ 		if c.Name == name {
+-			return DecisionHandled, c.Run(ctx, req)
++			if c.Buttons != nil {
++				return DecisionHandled, c.Buttons(ctx, req)
++			}
++			return DecisionHandled, Reply{Text: c.Run(ctx, req)}
+ 		}
+ 	}
+-	return DecisionHandled, fmt.Sprintf("Unknown command /%s. Send /help to see the commands.", name)
++	return DecisionHandled, Reply{Text: fmt.Sprintf("Unknown command /%s. Send /help to see the commands.", name)}
+ }
+ 
+ // RouteCallback applies the access rules of Route to a button press and
+diff --git a/chatbridge/router_test.go b/chatbridge/router_test.go
+index aad77d9..12670f0 100644
+--- a/chatbridge/router_test.go
++++ b/chatbridge/router_test.go
+@@ -272,3 +272,20 @@ func TestRouteCallbackAccess(t *testing.T) {
+ 		t.Fatalf("Route on a press: %v", d)
+ 	}
+ }
++
++func TestRouteReplyCarriesButtons(t *testing.T) {
++	r := testRouter()
++	r.Commands = append(r.Commands, Command{
++		Name: "pick", Summary: "pick one",
++		Buttons: func(_ context.Context, _ Request) Reply {
++			return Reply{Text: "pick:", Buttons: [][]Button{{{Text: "a", Data: "pick:a"}}}}
++		},
++	})
++	d, reply := r.RouteReply(context.Background(), KindTelegram, Access{Chats: []string{"100"}}, msg("100", "/pick"))
++	if d != DecisionHandled || reply.Text != "pick:" || len(reply.Buttons) != 1 || reply.Buttons[0][0].Data != "pick:a" {
++		t.Fatalf("got %v %+v", d, reply)
++	}
++	if _, text := r.Route(context.Background(), KindTelegram, Access{Chats: []string{"100"}}, msg("100", "/pick")); text != "pick:" {
++		t.Fatalf("Route text = %q", text)
++	}
++}
+diff --git a/server/chatbridge.go b/server/chatbridge.go
+index 0f99ec8..b3394c8 100644
+--- a/server/chatbridge.go
++++ b/server/chatbridge.go
+@@ -305,7 +305,7 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration
+ 			r.handleCallback(ctx, tr, cfg, router, acc, kind, u)
+ 			continue
+ 		}
+-		decision, reply := router.Route(ctx, kind, acc, u)
++		decision, reply := router.RouteReply(ctx, kind, acc, u)
+ 		switch decision {
+ 		case chatbridge.DecisionRefused:
+ 			log.Printf("%s refused chat %s (%q, user %s @%q): not allowed", tag, u.ChatID, u.ChatType, u.UserID, u.UserName)
+@@ -316,12 +316,18 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration
+ 			// operator typed, including target details.
+ 			log.Printf("%s handled a message in chat %s from user %s", tag, u.ChatID, u.UserID)
+ 		}
+-		if reply == "" {
++		if reply.Text == "" && len(reply.Buttons) == 0 {
+ 			continue
+ 		}
+ 		sendCtx, cancelSend := context.WithTimeout(ctx, chatBridgeSendWait)
+-		if err := tr.Send(sendCtx, cfg, u.ChatID, reply); err != nil {
+-			log.Printf("%s reply to chat %s failed: %v", tag, u.ChatID, err)
++		var sendErr error
++		if len(reply.Buttons) > 0 {
++			_, sendErr = tr.SendButtons(sendCtx, cfg, u.ChatID, reply.Text, reply.Buttons)
++		} else {
++			sendErr = tr.Send(sendCtx, cfg, u.ChatID, reply.Text)
++		}
++		if sendErr != nil {
++			log.Printf("%s reply to chat %s failed: %v", tag, u.ChatID, sendErr)
+ 		}
+ 		cancelSend()
+ 	}
+diff --git a/server/chatbridge_commands.go b/server/chatbridge_commands.go
+index ed5986d..9eef4c5 100644
+--- a/server/chatbridge_commands.go
++++ b/server/chatbridge_commands.go
+@@ -2,9 +2,13 @@ package server
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"log"
++	"net/http"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -50,8 +54,9 @@ func (s *Server) chatBridgeHandlers(kind string) chatBridgeHandlerSet {
+ 		chatbridge.Command{Name: "pause", Usage: "[id]", Summary: "pause the task", Run: s.bridgePause},
+ 		chatbridge.Command{Name: "resume", Usage: "[id]", Summary: "resume the task", Run: s.bridgeResume},
+ 		chatbridge.Command{Name: "findings", Usage: "[id]", Summary: "the task's findings, most severe first", Run: s.bridgeFindings},
++		chatbridge.Command{Name: "model", Usage: "[id] [model]", Summary: "pick a free model, or switch the task's LLM profile", Run: s.bridgeModel, Buttons: s.bridgeModelButtons},
+ 	)
+-	return chatBridgeHandlerSet{Commands: cmds, Text: s.bridgeText, Callback: s.bridgeApprovalPress}
++	return chatBridgeHandlerSet{Commands: cmds, Text: s.bridgeText, Callback: s.bridgeCallbackPress}
+ }
+ 
+ const bridgeNoTaskReply = "No task selected. Send /tasks to see the tasks, then /task <id>. After that, messages without a slash go to that task's main agent."
+@@ -378,3 +383,233 @@ func bridgeSeverityLine(c db.FindingSeverityCounts, compact bool) string {
+ }
+ 
+ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
++
++// bridgeModel manages the LLM profile of the selected task from the chat:
++//
++//	/model              list the profiles, the task's active one marked
++//	/model <id>         make profile id the task's active profile
++//	/model <id> <name>  change that profile's model first, then switch
++//
++// The free model catalog of the OpenCode sidecar changes constantly, so the
++// model of a profile can be replaced from the chat without the web UI.
++func (s *Server) bridgeModel(ctx context.Context, req chatbridge.Request) string {
++	args := strings.Fields(req.Args)
++	if len(args) == 0 {
++		return s.bridgeModelList(ctx, req)
++	}
++	id, err := strconv.ParseInt(strings.TrimPrefix(args[0], "#"), 10, 64)
++	if err != nil || id <= 0 {
++		return "Usage: /model <profile-id> [model]. Send /model alone to list the profiles."
++	}
++	p, err := s.m.PG().ProfileByID(id)
++	if err != nil || p == nil {
++		return fmt.Sprintf("No LLM profile %d. Send /model to list them.", id)
++	}
++	if len(args) > 1 {
++		p.Model = strings.Join(args[1:], " ")
++		if _, err := s.m.PG().SaveProfile(p); err != nil {
++			return "Could not update the profile: " + err.Error()
++		}
++		s.invalidateProfileAgents()
++	}
++	t, reply := s.bridgeTaskFor(ctx, req, "")
++	if t == nil {
++		return reply
++	}
++	state := t.llmStateSnapshot()
++	ids := state.ProfileIDs
++	found := false
++	for _, existing := range ids {
++		if existing == id {
++			found = true
++			break
++		}
++	}
++	if !found {
++		ids = append(ids, id)
++	}
++	if _, err := s.m.ReplaceTaskLLMProfiles(t.ID, ids, id); err != nil {
++		return "Could not switch the profile: " + err.Error()
++	}
++	t.Notify()
++	go s.reconcileConcurrency()
++	return fmt.Sprintf("Task %s now uses profile %d (%s · %s).", t.ID, p.ID, p.Name, p.Model)
++}
++
++// bridgeModelList renders the profile table for /model.
++func (s *Server) bridgeModelList(ctx context.Context, req chatbridge.Request) string {
++	profiles, err := s.m.PG().ListProfiles()
++	if err != nil {
++		log.Printf("%s list LLM profiles: %v", chatBridgeLogTag(req.Kind), err)
++		return "Could not read the LLM profiles."
++	}
++	if len(profiles) == 0 {
++		return "No LLM profiles yet. Add one in ARTEX → System → LLM."
++	}
++	var active int64
++	if id, err := s.m.PG().ChatBridgeTask(ctx, req.Kind, req.ChatID); err == nil && id != "" {
++		if t, ok := s.m.Task(id); ok {
++			if state := t.llmStateSnapshot(); state.ActiveID != nil {
++				active = *state.ActiveID
++			}
++		}
++	}
++	var b strings.Builder
++	b.WriteString("LLM profiles:\n")
++	for _, p := range profiles {
++		mark := " "
++		if p.ID == active {
++			mark = "*"
++		}
++		fmt.Fprintf(&b, "%s %d. %s (%s · %s)\n", mark, p.ID, p.Name, p.Format, p.Model)
++	}
++	b.WriteString("\n/model <id> switches the task's profile.\n/model <id> <model> changes that profile's model first.")
++	return b.String()
++}
++
++// bridgeModelButtons answers /model. Without arguments it lists the free
++// models of the current endpoint as inline buttons; a press arrives at
++// bridgeCallbackPress with "model:<id>". With arguments it is the text command.
++func (s *Server) bridgeModelButtons(ctx context.Context, req chatbridge.Request) chatbridge.Reply {
++	if strings.TrimSpace(req.Args) != "" {
++		return chatbridge.Reply{Text: s.bridgeModel(ctx, req)}
++	}
++	models, profile, err := s.freeModels(ctx, req)
++	if err != nil {
++		log.Printf("%s free model list: %v", chatBridgeLogTag(req.Kind), err)
++		return chatbridge.Reply{Text: s.bridgeModelList(ctx, req)}
++	}
++	if len(models) == 0 {
++		return chatbridge.Reply{Text: "The model endpoint lists no free model right now. Use /model <profile-id> <model> to set one by name."}
++	}
++	var rows [][]chatbridge.Button
++	for i := 0; i < len(models); i += 2 {
++		row := []chatbridge.Button{{Text: models[i], Data: "model:" + models[i]}}
++		if i+1 < len(models) {
++			row = append(row, chatbridge.Button{Text: models[i+1], Data: "model:" + models[i+1]})
++		}
++		rows = append(rows, row)
++	}
++	return chatbridge.Reply{
++		Text:    fmt.Sprintf("Free models (%d) from %s. Tap one to use it:", len(models), profile.Name),
++		Buttons: rows,
++	}
++}
++
++// freeModels reads the live model list of the profile's endpoint and keeps the
++// models it prices at zero. The list changes often, so it is never cached here.
++func (s *Server) freeModels(ctx context.Context, req chatbridge.Request) ([]string, *db.LLMProfile, error) {
++	profile := s.bridgeModelProfile(ctx, req)
++	if profile == nil {
++		return nil, nil, errors.New("no active LLM profile")
++	}
++	if strings.TrimSpace(profile.BaseURL) == "" {
++		return nil, profile, errors.New("the active profile has no base URL")
++	}
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(profile.BaseURL, "/")+"/models", nil)
++	if err != nil {
++		return nil, profile, err
++	}
++	client := &http.Client{Timeout: 10 * time.Second}
++	resp, err := client.Do(request)
++	if err != nil {
++		return nil, profile, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil, profile, fmt.Errorf("model list answered HTTP %d", resp.StatusCode)
++	}
++	var payload struct {
++		Data []struct {
++			ID   string `json:"id"`
++			Cost *struct {
++				Text *struct {
++					Input *struct {
++						Price float64 `json:"price"`
++					} `json:"input"`
++				} `json:"text"`
++			} `json:"cost"`
++		} `json:"data"`
++	}
++	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload); err != nil {
++		return nil, profile, err
++	}
++	seen := map[string]bool{}
++	var out []string
++	for _, m := range payload.Data {
++		// Only a model the endpoint explicitly prices at zero is free; a
++		// missing cost is not a promise.
++		if m.ID == "" || seen[m.ID] || m.Cost == nil || m.Cost.Text == nil || m.Cost.Text.Input == nil || m.Cost.Text.Input.Price != 0 {
++			continue
++		}
++		seen[m.ID] = true
++		out = append(out, m.ID)
++	}
++	sort.Strings(out)
++	return out, profile, nil
++}
++
++// bridgeModelProfile is the LLM profile the chat runs on: the selected task's
++// active profile, else the global active one.
++func (s *Server) bridgeModelProfile(ctx context.Context, req chatbridge.Request) *db.LLMProfile {
++	if id, err := s.m.PG().ChatBridgeTask(ctx, req.Kind, req.ChatID); err == nil && id != "" {
++		if t, ok := s.m.Task(id); ok {
++			if state := t.llmStateSnapshot(); state.ActiveID != nil {
++				if p, err := s.m.PG().ProfileByID(*state.ActiveID); err == nil && p != nil {
++					return p
++				}
++			}
++		}
++	}
++	p, err := s.m.PG().ActiveProfile()
++	if err != nil {
++		return nil
++	}
++	return p
++}
++
++// bridgeCallbackPress routes a button press: model choices to the model
++// handler, everything else to the approval buttons.
++func (s *Server) bridgeCallbackPress(ctx context.Context, req chatbridge.Request) chatbridge.CallbackReply {
++	if modelID, ok := strings.CutPrefix(req.Args, "model:"); ok {
++		return s.bridgeModelPress(ctx, req, modelID)
++	}
++	return s.bridgeApprovalPress(ctx, req)
++}
++
++// bridgeModelPress applies a model chosen from the /model buttons: it becomes
++// the model of the chat's active profile and the cached providers are dropped.
++func (s *Server) bridgeModelPress(ctx context.Context, req chatbridge.Request, modelID string) chatbridge.CallbackReply {
++	tag := chatBridgeLogTag(req.Kind)
++	modelID = strings.TrimSpace(modelID)
++	if modelID == "" || len(modelID) > 128 {
++		return chatbridge.CallbackReply{Toast: "This button is not recognized."}
++	}
++	b, err := s.m.PG().ChatBridgeByKind(ctx, req.Kind)
++	if err != nil || !b.Enabled || !stillAllowed(b, req) {
++		return chatbridge.CallbackReply{Toast: "This button no longer works."}
++	}
++	profile := s.bridgeModelProfile(ctx, req)
++	if profile == nil {
++		return chatbridge.CallbackReply{Toast: "No active LLM profile."}
++	}
++	previous := profile.Model
++	profile.Model = modelID
++	if _, err := s.m.PG().SaveProfile(profile); err != nil {
++		log.Printf("%s save model %q on profile %d: %v", tag, modelID, profile.ID, err)
++		return chatbridge.CallbackReply{Toast: "Could not save the model."}
++	}
++	s.invalidateProfileAgents()
++	if profile.IsDefault {
++		if cfg, ok := s.loadLLMConfig(); ok {
++			_ = s.applyLLM(cfg)
++		}
++	}
++	if id, err := s.m.PG().ChatBridgeTask(ctx, req.Kind, req.ChatID); err == nil && id != "" {
++		if t, ok := s.m.Task(id); ok {
++			t.Notify()
++		}
++	}
++	log.Printf("%s model of profile %d set from chat %s: %q -> %q", tag, profile.ID, req.ChatID, previous, modelID)
++	return chatbridge.CallbackReply{Toast: "Model: " + modelID, Edit: fmt.Sprintf("Model set to %s (profile %s).", modelID, profile.Name)}
++}

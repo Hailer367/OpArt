@@ -32,6 +32,8 @@ OpArt/
 │   ├── bootstrap.sh    clone the three repositories into repos/ (once)
 │   ├── start-sidecar.sh
 │   └── rotate.sh
+├── patches/
+│   └── artex-opart.patch   ARTEX changes (/model buttons), applied after cloning
 └── repos/              local checkouts, fetched by bootstrap.sh (not committed)
     ├── ARTEX/          the operator (includes the /model Telegram command)
     ├── opencode/       the provider library (@opencode/ai) - used directly

@@ -49,9 +49,19 @@ save_config() {
 ensure_dirs() { mkdir -p "$RUN" "$LOGS" "$DATA" "$BIN"; }
 
 # The upstream checkouts are not committed; a new device fetches them once.
+# ARTEX also carries OpArt's patch (the /model Telegram buttons).
+artex_patched() {
+  local patch="$DIR/patches/artex-opart.patch"
+  [ -f "$patch" ] || return 0
+  [ -d "$DIR/repos/ARTEX" ] || return 1
+  git -C "$DIR/repos/ARTEX" apply --reverse --check "$patch" >/dev/null 2>&1
+}
 ensure_repos() {
-  if [ ! -d "$DIR/repos/ARTEX" ] || [ ! -d "$DIR/repos/opencode" ] || [ ! -d "$DIR/repos/OP" ]; then
-    say "first run: fetching the repositories ..."
+  local need=0 r
+  for r in ARTEX opencode OP; do [ -d "$DIR/repos/$r" ] || need=1; done
+  if [ "$need" = 0 ] && ! artex_patched; then need=1; fi
+  if [ "$need" = 1 ]; then
+    say "fetching the repositories / applying the ARTEX patch ..."
     "$DIR/scripts/bootstrap.sh" || fail "could not fetch the repositories (see the output above)"
   fi
 }
