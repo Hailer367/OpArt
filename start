@@ -369,7 +369,7 @@ cmd_up() {
   if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then prompt_telegram; fi
   if [ -z "$ADMIN_PASSWORD" ]; then ADMIN_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24); save_config; fi
   pg_up
-  opencode_server_up
+  ocserver_up
   sidecar_up
   artex_up
   local token; token=$(api_token)
@@ -382,7 +382,7 @@ cmd_up() {
   say "Telegram: send /help to your bot."
 }
 
-cmd_down() { artex_down; sidecar_down; opencode_server_down; pg_down; say "stopped."; }
+cmd_down() { artex_down; sidecar_down; ocserver_down; pg_down; say "stopped."; }
 
 cmd_status() {
   load_config
