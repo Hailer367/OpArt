@@ -1,0 +1,37 @@
+diff --git a/agent/provider.go b/agent/provider.go
+index bc8ec76..b3506b7 100644
+--- a/agent/provider.go
++++ b/agent/provider.go
+@@ -537,6 +537,11 @@ func IsQuotaExhaustedMessage(message string) bool {
+ 		return false
+ 	}
+ 	markers := []string{
++		// opencode gateway free tier: {"type":"FreeUsageLimitError","message":"Free usage limit reached..."}
++		// (429). The free pool being spent is account-level exhaustion, not a
++		// transient per-minute rate limit, so fail over immediately instead of
++		// retrying the same dead endpoint.
++		"freeusagelimiterror", "free usage limit", "free-limit",
+ 		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted", "quota has been exhausted",
+ 		"exceeded your current quota", "billing_hard_limit_reached",
+ 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
+diff --git a/agent/provider_quota_test.go b/agent/provider_quota_test.go
+index 3f7f131..d982f3d 100644
+--- a/agent/provider_quota_test.go
++++ b/agent/provider_quota_test.go
+@@ -26,6 +26,8 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
+ 		`credit balance is too low`,
+ 		`insufficient funds, please top up`,
+ 		`Your daily usage quota has been exhausted.`,
++		`{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode; subscribe to OpenCode Go to keep going"}}`,
++		`free-limit: usage limit reached`,
+ 	}
+ 	for _, message := range positive {
+ 		if !IsQuotaExhaustedMessage(message) {
+@@ -65,6 +67,7 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
+ 		wantStatus int
+ 	}{
+ 		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"insufficient_quota"}`, wantStatus: http.StatusPaymentRequired},
++		{name: "opencode free limit", status: http.StatusTooManyRequests, body: `{"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`, wantStatus: http.StatusPaymentRequired},
+ 		{name: "ordinary rate limit", status: http.StatusTooManyRequests, body: `{"message":"rate limit exceeded"}`, wantStatus: http.StatusTooManyRequests},
+ 		{name: "server error", status: http.StatusInternalServerError, body: `insufficient_quota`, wantStatus: http.StatusInternalServerError},
+ 	}

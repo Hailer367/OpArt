@@ -1,12 +1,3 @@
-node_modules/
-dist/
-.env
-*.log
-# The upstream checkouts are local working copies, fetched by scripts/bootstrap.sh.
-repos/
-# Runtime state.
-config
-.pgdata/
-run/
-data/
-bin/
+__pycache__/
+*.prev.json
+*.tmp

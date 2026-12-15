@@ -1,161 +1,165 @@
-# OpArt
+# ARTEX on opencode's free models — with live roster tracking
 
-OpArt wires ARTEX, OpenCode and OP into one stack: **ARTEX is the operator**
-(prompts, tools, planner/worker loop, task state, UI, Telegram bridge),
-**OpenCode contributes only its model-provider layer**, and **OP rotates the
-host exit IP** when the free tier says you are out.
+ARTEX (autonomous pentesting platform) using opencode's hosted gateway models
+as its LLM backend, restricted to models that are **free right now**, with an
+automated tracker because opencode adds/removes free models constantly.
 
-Repository: https://github.com/Hailer367/OpArt
+No forked mega-merge needed: opencode's gateway is OpenAI/Anthropic-wire-
+compatible, and ARTEX already resolves opencode's mandatory
+`x-opencode-session` header for these endpoints (`llmpolicy/policy.go` in
+ARTEX). This directory adds the part that was missing: knowing which models
+are actually free today, and keeping ARTEX's profiles in sync as that
+changes.
 
-```
-Telegram ──> ARTEX (Go, operator)
-                │  OpenAI-compatible LLM profile
-                ▼
-          sidecar (Bun, @opencode/ai) ──> opencode.ai gateway (free models, key "public")
-                │
-                └─ on a limit: OP rotate ──> new exit IP ──> retry
-```
+## The tracking rule (the reliable part)
 
-## Layout
+The catalog bundled in the opencode repo is **not** a source of truth — when
+this was built (Dec 2026), it listed 58 models at $0, of which 49 were no
+longer free (48 marked `deprecated` upstream, the rest no longer offered).
+A model is counted free-and-usable only if **all** hold:
 
-```
-OpArt/
-├── start               one-command launcher with the interactive menu
-├── package.json        bun workspace: sidecar + the local OpenCode packages
-├── sidecar/            the bridge (OpenAI-compatible endpoint over @opencode/ai)
-│   └── src/
-│       ├── index.ts    HTTP server, SSE translation, retry/rotation
-│       ├── openai.ts   OpenAI wire format <-> @opencode/ai request types
-│       ├── rotate.ts   limit classification + OP rotation
-│       └── probe.ts    debug: stream one model call, print every event
-├── scripts/
-│   ├── bootstrap.sh    clone the three repositories into repos/ (once)
-│   ├── start-sidecar.sh
-│   └── rotate.sh
-├── patches/
-│   └── artex-opart.patch   ARTEX changes (/model buttons), applied after cloning
-└── repos/              local checkouts, fetched by bootstrap.sh (not committed)
-    ├── ARTEX/          the operator (includes the /model Telegram command)
-    ├── opencode/       the provider library (@opencode/ai) - used directly
-    └── OP/             exit-IP rotation
-```
+1. Listed **now** by the live gateway
+   (`GET https://opencode.ai/inference/openai/v1/models`, 129 models today).
+2. Gateway prices it **$0 input and $0 output**.
+3. models.dev (the upstream catalog opencode syncs from,
+   `https://models.dev/experimental/v2.0/api.json`) also prices it $0 and
+   does **not** mark it `deprecated`.
+4. It supports **tool calling** (ARTEX's planner/workers are tool-driven).
+5. Its API is one ARTEX speaks (`chat-completions`→OpenAI,
+   `responses`→OpenAI Responses, `messages`→Anthropic).
 
-The bun workspace links `@opencode/ai` to `repos/opencode/packages/ai`, so the
-sidecar runs the local checkout's code instead of a registry copy. `repos/` is
-fetched once per device by `scripts/bootstrap.sh` (or automatically by
-`./start`), and `bun.lock` makes the dependency install reproducible.
+Fail-closed: missing price, gateway/catalog price disagreement, or a
+gateway-free model not yet in the catalog ⇒ excluded (and reported in
+`free_models.json` under `excluded`). Gateway unreachable ⇒ abort, previous
+output untouched. models.dev unreachable alone ⇒ degraded mode (gateway
+evidence only), flagged in the output.
 
-## Run
+Snapshot at build time (regenerate; do not trust this list later): **10
+models** — `big-pickle`, `deepseek-v4.1-flash-free`, `flint-v1.1-free`,
+`hy4-flash-free`, `iceman-free`, `mimo-v2.6-flash-free`,
+`nemotron-3.5-lightning-free`, `nemotron-3.5-super-vl-free` (OpenAI format),
+`muse-ember-1.1-free`, `subq-savant-1.4-free` (Responses format).
+`jev-1.13-free` is $0 but is a decision API without tools — excluded.
+
+## Use
 
 ```bash
-./start
+# 1. Refresh the roster (prints drift vs the previous run; idempotent)
+./sync-and-seed.sh
+
+# 2. Push/update ARTEX profiles (needs a logged-in ARTEX JWT)
+ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN=<jwt> ./sync-and-seed.sh --apply
+# OPENCODE_API_KEY=... to use a real account key instead of "public"
 ```
 
-That opens the menu: it asks for the Telegram bot token and chat id, then
-starts PostgreSQL (local cluster under `.pgdata`), the sidecar, ARTEX, registers
-the sidecar as ARTEX's active LLM profile and pushes the Telegram settings into
-ARTEX. The admin password is generated once and kept in `./config`.
+Seeding creates/updates one profile per free model named `oc-free/<model>`,
+with correct format/base URL, real context window (capped at ARTEX's 1000K),
+streaming on, and `session_header_mode=auto` (without it the gateway returns
+`400 MissingSessionID`). Models that stop being free get
+`pool_exclude=true` — never deleted, never touching non-`oc-free/*` profiles.
 
-Non-interactive commands:
+Then in ARTEX, once: mark `oc-free/big-pickle` as the default profile
+(System → LLM), set concurrent workers ≥ 2 (System → Settings), enable
+traffic capture + Agent Auto Traffic Binding (else findings can't close
+goals by proof), and per task select the `oc-free/*` chain with **Enable
+multi-LLM worker rotation** on.
+
+### Avoiding the free-tier limit (OP port, `rotate.py`)
+
+The public-key free pool answers `FreeUsageLimitError` long before an
+ARTEX task is done. OP's answer — rotating the exit IP and proving the new
+route with a probe before trusting it — is what `rotate.py` implements.
+(Note from local testing: at times the pool reads exhausted from *every*
+egress at once — direct, several WARP exits, Tor exits, all models — i.e.
+the shared public bucket itself is spent, and no rotation helps until its
+window resets (`Retry-After` was ~70 min when measured). Rotation is still
+the mechanism that recovers fastest when per-route windows apply.)
+`rotate.py` is [OP](https://github.com/Hailer367/OP)'s engine
+(`OP_VERSION 0.4.3`) ported from the opencode TUI to ARTEX: same egress
+methods (**WARP** re-registration, **TOR** circuit restart bridged by the
+bundled `socks_http_bridge.py` — ARTEX profile proxies must be http/https
+(its save API rejects socks5), and Debian's privoxy is AppArmor-confined
+to `/etc/privoxy`, so OP's privoxy bridge doesn't work there —
+**proxy list**, your own `EGRESS_CMD`, or none), same verification chain
+(trace answers → different exit IP → TLS to `opencode.ai` → probe survives),
+same 3-class limit patterns (noop > rotate > ask, ask throttled 600s), same
+loop guard (5 rotations / 30 min). Differences, by necessity: there is no
+TUI to kill/resume — ARTEX keeps running and rotation rewrites the `proxy`
+field on the `oc-free/*` profiles (ARTEX ignores `*_PROXY` env vars) — and
+the probe is one tiny chat completion through the candidate route instead
+of a throwaway `opencode run` session, so no opencode binary is needed.
 
 ```bash
-./start up          # start everything (prompts only for missing settings)
-./start down        # stop ARTEX, the sidecar and PostgreSQL
-./start status      # what runs on which port
-./start logs [artex|sidecar|postgres]
-./start telegram    # change bot token / chat id
-./start model       # show or set the model (e.g. ./start model glm-5-free)
-./start rotate      # rotate the exit IP through OP
+python3 rotate.py status                 # route, exit IP, gateway (+ --probe for a live limit check)
+python3 rotate.py up --apply             # bring the route up, write it into ARTEX profiles
+python3 rotate.py rotate --apply         # verified hunt for a fresh exit IP (manual)
+python3 rotate.py watch --art-log artex.log --apply   # tail ARTEX's log; rotate on limit lines
+python3 rotate.py test                   # offline self-test (fake trace/gateway hunt)
 ```
 
-By default the launcher starts the ARTEX panel with
-`-dev-insecure-no-isolation` when it is not root (the panel cannot drop
-privileges). Tool execution inside the Docker runner stays isolated. Set
-`ARTEX_UNISOLATED=0` in `./config` when running ARTEX as root.
+Config mirrors OP: `~/.config/artex-opencode/config` (KEY=VALUE, env wins)
+and `patterns.conf` beside it; state in `~/.local/state/artex-opencode/`.
+`EGRESS=warp` on a host without root/passwordless sudo for `warp-svc` will
+fall back according to `EGRESS` (`auto`: warp → tor → proxy list → direct).
+If ARTEX runs in Docker, the proxy it sees is usually not `127.0.0.1`:
+pass `--art-proxy-url http://host.docker.internal:40000` (host route) or
+run ARTEX on the host network. ARTEX also rejects private proxy hosts
+unless the exact `host:port` is allowlisted in its environment
+(`ARTEX_LLM_PRIVATE_ENDPOINTS=host.docker.internal:40000`) — saves fail
+with `proxy URL host is not allowed` otherwise (verified live).
+Seeding after a rotation keeps the applied
+proxy (read from state), so `sync-and-seed.sh --apply` won't undo it.
 
-If you prefer to start only the sidecar:
+### Optional: fail fast on free-quota exhaustion
+
+Stock ARTEX treats opencode's `FreeUsageLimitError` 429 as a transient rate
+limit and retries the same endpoint. `patches/artex-opencode-freequota-failover.patch`
+classifies it as quota exhaustion (immediate profile failover/rotation);
+applies cleanly to ARTEX `main`, tests included:
 
 ```bash
-export PATH="$HOME/.bun/bin:$PATH"
-bun install                      # once per fresh checkout
-./scripts/start-sidecar.sh       # host, http://127.0.0.1:4095
+cd ARTEX && git apply ../artex-opencode/patches/artex-opencode-freequota-failover.patch
 ```
 
-Then in ARTEX (System -> LLM) add a profile:
+### Keep it current (cron)
 
-| field  | value                          |
-|--------|--------------------------------|
-| format | `openai`                       |
-| base URL | `http://127.0.0.1:4095/v1`    |
-| API key | `public` (any value works)     |
-| model  | any id from `GET /v1/models` (e.g. `glm-5-free`) |
+```cron
+17 * * * * cd /path/to/artex-opencode && ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN=... ./sync-and-seed.sh --apply >>sync.log 2>&1
+```
 
-The model list is proxied live from the gateway, so the changing free catalog
-never needs a redeploy: refresh it in the UI or change the profile's model from
-Telegram.
+`--check` exits 1 on any roster drift without writing — suitable for alerting
+cron/CI instead of auto-applying.
 
-## Telegram
+## Files
 
-`/model` lists the free models of the current endpoint as **inline buttons**;
-tap one and it becomes the model of the chat's active profile (the profile is
-updated and cached providers are rebuilt). `/model <id> [model]` is the text
-form: switch the selected task's active profile, or change a profile's model.
-`/new <goal>` creates a task from the chat, selects it and pauses it, so plain
-messages reach its main agent until `/resume`. `/task <id>` selects an
-existing task.
+| file | what |
+|---|---|
+| `sync_free_models.py` | fetch both sources, apply the 5-part rule, write `free_models.json` with drift report (`--probe` optionally pings each model once) |
+| `seed_artex.py` | idempotent ARTEX profile create/update/pool-exclude via `/api/llm/profiles` |
+| `sync-and-seed.sh` | both steps; `--check` / `--apply` |
+| `rotate.py` | OP egress rotation (warp/tor/proxy/exec), hunt+probe, ARTEX-log watch |
+| `socks_http_bridge.py` | http-proxy → SOCKS5 (tor) bridge for the TOR method |
+| `free_models.json` | last synced roster (+ exclusions with reasons) |
+| `patches/` | ARTEX free-quota failover patch |
+| `test_sync.py`, `test_rotate.py` | offline tests: `python3 -m unittest test_rotate test_sync -v` |
 
-## Share this machine (agent access for debugging)
+## Caveats
 
-`./start share <relay-url> <secret>` keeps a temporary shell open: it polls the
-relay, runs the commands the agent sends, and posts their output back until the
-agent sends `exit` or you press Ctrl+C. Nothing listens on your machine; the
-connection is outbound only. The relay URL and secret come from the agent, and
-the secret is required on every request because the tunnel URL is public.
+- Free quota is pooled per egress IP, not per model (two different models
+  returned the same `FreeUsageLimitError` from one shared egress). That is
+  what OP rotation is for: changing the exit IP is the reset. The seeder
+  uses the literal `public` key by default (as intended); set
+  `OPENCODE_API_KEY` only if you want an account key instead.
+- One faithful-port quirk inherited from OP: its default noop patterns
+  contain `context length`/`context window`, not the literal
+  `context limit` its comment mentions, so that exact phrase classifies as
+  rotate. Kept verbatim for parity; override in `patterns.conf` if wanted.
+- Some $0 models carry paid context-tier overrides (`conditional_pricing`
+  in `free_models.json`) — base price $0, large-context requests may bill.
+- New gateway models appear in `excluded.free_at_gateway_not_in_catalog`
+  until models.dev catches up (fail-closed by design).
+- Models churn fast in both directions; never hard-code a model list —
+  always run the sync. `--probe` verifies actual answerability at the cost
+  of one tiny request per model.
 
-The relay itself (`share/relay.ts`, started with `scripts/relay.sh` plus a
-cloudflared quick tunnel) is the agent-side piece and is not needed on your
-machine.
-
-## Model source
-
-`MODEL_SOURCE` in `./config` (menu option 9) picks where models come from:
-
-- `sidecar` (default): the sidecar builds the provider itself with
-  `@opencode/ai`.
-- `opencode`: the patched OpenCode server (from `repos/opencode`) owns model
-  resolution, credentials and the free tier; the sidecar forwards to its
-  `/api/experimental/openai` endpoint and keeps doing OP rotation and the
-  OpenAI translation for clients.
-
-The OpenCode patch (`patches/opencode-opart.patch`) adds that raw endpoint:
-`POST /api/experimental/openai/chat/completions` with OpenAI request/response
-(streaming included), backed by the server's `ModelResolver` and `AI.Service`
-and nothing else - no session loop, prompts or tools of OpenCode run.
-
-## OP rotation
-
-The sidecar rotates on a limit answer by running `repos/OP/start rotate`
-(override with `OP_ROTATE_CMD`). OP swaps the exit IP, checks the route can
-reach the gateway and proves it with a throwaway session before accepting it.
-Transient rate limits rotate at most once per `OP_ASK_COOLDOWN` (600s), like OP.
-
-Important: requests must go through the rotated route. OP uses a local proxy
-(WARP: `http://127.0.0.1:40000`), and Bun's fetch does not read `*_PROXY` by
-itself, so set `SIDECAR_EGRESS_PROXY` (see `.env.example`). OP needs root or
-passwordless sudo for WARP; without it, its tor/proxy/exec methods apply.
-
-## Notes
-
-- The free tier is keyless: OpenCode's own code uses the literal key `public`
-  when no key is set, and `GET https://opencode.ai/inference/openai/v1/models`
-  answers 200 with it.
-- Free models are rate-limited per exit IP and change often; long ARTEX runs
-  will rotate a lot. Pick models that advertise tool support.
-- Reasoning models can spend a whole turn thinking and return no visible
-  text. The sidecar detects that (no text, no tool call), retries once with a
-  lower reasoning effort and a nudge, and discards the empty attempt
-  (`SIDECAR_EMPTY_RETRY=0` disables it).
-- In the sandbox this stack was built in, every WARP exit IP was already
-  burned, so a successful free completion could not be shown here. The model
-  list, the 429 handling and the OP rotation were all verified.
-- Licenses: ARTEX is AGPL-3.0, OpenCode is MIT, OP is MIT.
+MIT (same as OP). ARTEX and opencode keep their own licenses/terms.
