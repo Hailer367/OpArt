@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+# OpArt - ARTEX on opencode's free models, without the free-tier stop.
+#
+#   ./start                 sync free roster, bring egress up, seed ARTEX, apply route
+#   ./start status          route, exit IP, roster, ARTEX reachability
+#   ./start rotate          verified hunt for a new exit IP (applied to ARTEX)
+#   ./start watch           tail ARTEX's log; rotate on limit lines
+#   ./start sync [--apply]  refresh the free-model roster (+ seed with --apply)
+#   ./start test            offline tests
+#
+# One config file: ~/.config/opart/config (KEY=VALUE, environment wins).
+# State: ~/.local/state/artex-opencode/. Linux only. Requires python3 + curl
+# (+ docker/warp-cli/tor only for the methods you use).
+#
+# License: MIT
+
+set -uo pipefail
+
+VERSION=0.1.0
+
+# Config keys that were already in the environment. A config file must not
+# override an explicit one-off override (EGRESS=tor ./start), so load_config
+# skips these. Collected before the defaults below fill every name in.
+ENV_KEYS=" $(compgen -e 2>/dev/null | tr '\n' ' ') "
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+SELF_DIR=$(dirname -- "$SELF")
+
+# ---------------------------------------------------------------- defaults
+EGRESS=${EGRESS:-auto}                 # auto | warp | tor | proxy | exec | none
+ARTEX_URL=${ARTEX_URL:-http://127.0.0.1:8787}
+ARTEX_TOKEN=${ARTEX_TOKEN:-}           # JWT; or set ARTEX_PASSWORD and start logs in for you
+ARTEX_PASSWORD=${ARTEX_PASSWORD:-}     # ARTEX admin password (username is literally "ARTEX")
+ARTEX_DIR=${ARTEX_DIR:-}               # ARTEX checkout with docker-compose.yml (for --with-artex)
+ART_PROXY_URL=${ART_PROXY_URL:-}       # proxy as ARTEX sees it (e.g. http://host.docker.internal:40001)
+ART_LOG=${ART_LOG:-}                   # ARTEX log file for watch (docker logs tap if unset + compose found)
+WITH_ARTEX=${WITH_ARTEX:-0}            # 1 = start the ARTEX compose stack if it is not reachable
+FORWARD_PORT=${FORWARD_PORT:-40001}    # host port forwarding to the local egress proxy (containerized ARTEX)
+PROBE=${PROBE:-1}                      # rotate.py probe (1 = prove each new IP with a chat ping)
+AUTO_INSTALL=${AUTO_INSTALL:-1}        # pass-through to rotate.py (WARP install)
+CONFIG=${OPART_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opart/config}
+STATE=${ARTEOP_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/artex-opencode}
+export ARTEOP_STATE=$STATE
+
+RESERVED=" STATE CONFIG SELF SELF_DIR VERSION "
+
+have() { command -v "$1" >/dev/null 2>&1; }
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$STATE/start.log" 2>/dev/null; }
+say()  { printf '\033[%sm%s\033[0m\n' "$1" "$2"; }
+ok()   { say 32 "  $*"; }
+warn() { say 33 "  $*"; }
+err()  { say 31 "  $*"; }
+dim()  { say 90 "  $*"; }
+die()  { err "$*"; exit 1; }
+
+load_config() {
+  [ -f "$CONFIG" ] || return 0
+  local k v line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*) continue ;; esac
+    k=${line%%=*}; v=${line#*=}
+    k=$(printf '%s' "$k" | tr -d '[:space:]')
+    [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    case $RESERVED in *" $k "*) continue ;; esac
+    case $ENV_KEYS in *" $k "*) continue ;; esac
+    printf -v "$k" '%s' "$v"
+  done <"$CONFIG"
+}
+
+# Pass egress/roate settings through to rotate.py (environment wins there too,
+# over ~/.config/artex-opencode/config which ./start supersedes for these keys).
+export_pass_env() {
+  local k
+  for k in EGRESS PROBE AUTO_INSTALL WARP_PORT WARP_WAIT TOR_SOCKS TOR_HTTP TOR_WAIT \
+           PROXY_LIST PROXY_TRY_MAX PROXY_TIMEOUT TRACE_URL GATEWAY_URL GATEWAY_CHAT_URL \
+           TRACE_CMD EGRESS_CMD ROTATE_TRIES ROTATE_COOLDOWN ROUTE_WAIT \
+           ROTATE_GATE_MAX ROTATE_GATE_WINDOW ASK_COOLDOWN ASK \
+           PAT_ROTATE PAT_ASK PAT_NOOP ART_PROXY_URL; do
+    [ -n "${!k:-}" ] && export "$k"
+  done
+  export ARTEX_URL
+}
+
+init_state() {
+  mkdir -p "$STATE" 2>/dev/null
+  chmod 700 "$STATE" 2>/dev/null
+  touch "$STATE/start.log" 2>/dev/null
+  chmod 600 "$STATE/start.log" 2>/dev/null
+  # trim the start log like OP trims op.log
+  local max=$((1024 * 1024)) size
+  size=$(stat -c%s "$STATE/start.log" 2>/dev/null || echo 0)
+  if [ "$size" -gt "$max" ]; then
+    tail -c "$((max / 2))" "$STATE/start.log" >"$STATE/start.log.tmp" 2>/dev/null \
+      && mv -f "$STATE/start.log.tmp" "$STATE/start.log"
+  fi
+}
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+json_get() { python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1],""))' "$1" 2>/dev/null; }
+
+state_field() {
+  python3 -c 'import json,sys
+try:
+    print(json.load(open(sys.argv[1])).get(sys.argv[2],""))
+except Exception:
+    print("")' "$STATE/state.json" "$1" 2>/dev/null
+}
+
+state_proxy_port() {
+  python3 -c 'import json,sys
+from urllib.parse import urlparse
+try:
+    print(urlparse(json.load(open(sys.argv[1])).get("proxy_url","")).port or "")
+except Exception:
+    print("")' "$STATE/state.json" 2>/dev/null
+}
+
+free_count() {
+  python3 -c 'import json,sys
+try:
+    print(len(json.load(open(sys.argv[1])).get("models",[])))
+except Exception:
+    print("?")' "$SELF_DIR/free_models.json" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- ARTEX auth
+art_code() {
+  curl -s -o /dev/null -w '%{http_code}' -m 5 "$ARTEX_URL/" 2>/dev/null
+}
+
+art_reachable() { [ "$(art_code)" = "200" ]; }
+
+profiles_ok() {
+  [ -n "${ARTEX_TOKEN:-}" ] || return 1
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 \
+    -H "Authorization: Bearer $ARTEX_TOKEN" "$ARTEX_URL/api/llm/profiles" 2>/dev/null)
+  [ "$code" = "200" ]
+}
+
+creds_password() {
+  [ -f "$STATE/creds" ] || return 0
+  grep '^ARTEX_PASSWORD=' "$STATE/creds" 2>/dev/null | tail -1 | cut -d= -f2-
+}
+
+login_art() {  # $1 = password; prints token or empty
+  local body
+  body=$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"username":"ARTEX","password":sys.stdin.read()}))' 2>/dev/null)
+  [ -n "$body" ] || return 0
+  curl -s -m 15 -X POST "$ARTEX_URL/api/auth/login" -H 'Content-Type: application/json' \
+    -d "$body" 2>/dev/null | json_get token
+}
+
+ensure_token() {
+  profiles_ok && return 0
+  local pw tok
+  pw=${ARTEX_PASSWORD:-$(creds_password)}
+  [ -n "$pw" ] || return 1
+  tok=$(login_art "$pw")
+  if [ -n "$tok" ]; then
+    ARTEX_TOKEN=$tok; export ARTEX_TOKEN
+    profiles_ok && return 0
+  fi
+  return 1
+}
+
+find_art_dir() {
+  local d
+  for d in "${ARTEX_DIR:-}" "$SELF_DIR/ARTEX" "$PWD/ARTEX" "$PWD/../ARTEX"; do
+    [ -n "$d" ] && [ -f "$d/docker-compose.yml" ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
+rand_hex() {  # $1 = bytes
+  if have openssl; then openssl rand -hex "$1" 2>/dev/null
+  else head -c "$1" /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n'; fi
+}
+
+ensure_artex_env() {  # $1 = art dir: create .env if absent; allowlist our proxy host:port
+  local dir=$1 envf=$1/.env want="host.docker.internal:$FORWARD_PORT"
+  if [ ! -f "$envf" ]; then
+    umask 077
+    {
+      printf 'POSTGRES_PASSWORD=%s\n' "$(rand_hex 16)"
+      printf 'ARTEX_RUNNER_TOKEN=%s\n' "$(rand_hex 32)"
+      printf 'ARTEX_BIND_ADDR=127.0.0.1\n'
+      printf 'ARTEX_LLM_PRIVATE_ENDPOINTS=%s\n' "$want"
+    } >"$envf"
+    chmod 600 "$envf"
+    log "created $envf (generated secrets; edit before any real exposure)"
+    ok "created $envf with generated secrets"
+    return 0
+  fi
+  if ! grep -q '^ARTEX_LLM_PRIVATE_ENDPOINTS=' "$envf"; then
+    printf 'ARTEX_LLM_PRIVATE_ENDPOINTS=%s\n' "$want" >>"$envf"
+    log "appended ARTEX_LLM_PRIVATE_ENDPOINTS=$want to $envf"
+  elif ! grep '^ARTEX_LLM_PRIVATE_ENDPOINTS=' "$envf" | grep -q "$want"; then
+    sed -i "s/^ARTEX_LLM_PRIVATE_ENDPOINTS=.*/&,${want}/" "$envf"
+    log "extended ARTEX_LLM_PRIVATE_ENDPOINTS in $envf with $want"
+  fi
+}
+
+# Bootstrap a fresh stack's admin (init with the one-time setup token from the
+# logs) or log in with a configured/stored password. Sets ARTEX_TOKEN.
+bootstrap_art_auth() {
+  local dir=$1 setup_tok pw body tok
+  ensure_token && return 0
+  setup_tok=$(cd "$dir" && docker compose logs artex 2>/dev/null \
+    | grep -o 'Setup token[^:]*: [a-f0-9]*' | tail -1 | awk '{print $NF}')
+  if [ -n "$setup_tok" ]; then
+    pw=$(rand_hex 12)
+    body=$(python3 -c 'import json,sys; print(json.dumps({"password":sys.argv[1],"setup_token":sys.argv[2]}))' \
+      "$pw" "$setup_tok" 2>/dev/null)
+    tok=$(curl -s -m 15 -X POST "$ARTEX_URL/api/auth/init" -H 'Content-Type: application/json' \
+      -d "$body" 2>/dev/null | json_get token)
+    if [ -n "$tok" ]; then
+      umask 077; printf 'ARTEX_PASSWORD=%s\n' "$pw" >"$STATE/creds"; chmod 600 "$STATE/creds"
+      ARTEX_TOKEN=$tok; export ARTEX_TOKEN
+      ok "ARTEX admin initialized; password saved to $STATE/creds (chmod 600)"
+      log "art: init via setup token succeeded"
+      return 0
+    fi
+  fi
+  warn "could not log in to ARTEX; set ARTEX_TOKEN or ARTEX_PASSWORD in $CONFIG"
+  log "art: auth bootstrap failed"
+  return 1
+}
+
+ART_LOCAL_CONTAINER=0
+start_artex() {
+  have docker || die "docker not found (needed for --with-artex)"
+  local dir
+  dir=$(find_art_dir) || die "no ARTEX checkout found (set ARTEX_DIR= in $CONFIG or pass --art-dir)"
+  say 36 "  starting ARTEX stack in $dir"
+  ensure_artex_env "$dir"
+  (cd "$dir" && docker compose up -d postgres artex >/dev/null 2>&1) \
+    || die "docker compose up failed in $dir (see: cd $dir && docker compose logs)"
+  local i
+  for ((i = 1; i <= 60; i++)); do
+    art_reachable && break
+    [ "$i" = 60 ] && die "ARTEX did not come up at $ARTEX_URL (see: cd $dir && docker compose logs artex)"
+    sleep 2
+  done
+  ART_LOCAL_CONTAINER=1
+  ok "ARTEX reachable at $ARTEX_URL"
+  bootstrap_art_auth "$dir" || true
+}
+
+start_forwarder() {  # $1 = local proxy port on the host
+  local local_port=$1
+  [ -n "$local_port" ] || return 0
+  if port_open "$FORWARD_PORT"; then
+    log "forwarder port $FORWARD_PORT already listening (assuming ours)"
+    return 0
+  fi
+  nohup python3 "$SELF_DIR/socks_http_bridge.py" --forward \
+    "0.0.0.0:$FORWARD_PORT=127.0.0.1:$local_port" >>"$STATE/forwarder.log" 2>&1 &
+  echo $! >"$STATE/forwarder.pid"
+  sleep 1
+  if port_open "$FORWARD_PORT"; then
+    ok "proxy forwarder 0.0.0.0:$FORWARD_PORT -> 127.0.0.1:$local_port (pid $(cat "$STATE/forwarder.pid"))"
+  else
+    warn "forwarder did not come up (see $STATE/forwarder.log)"
+  fi
+}
+
+# ---------------------------------------------------------------- steps
+step_sync() {
+  say 36 "  syncing free-model roster"
+  (cd "$SELF_DIR" && python3 sync_free_models.py) || die "sync failed (network to opencode.ai / models.dev?)"
+}
+
+step_seed() {
+  say 36 "  seeding ARTEX profiles"
+  (cd "$SELF_DIR" && ARTEX_URL="$ARTEX_URL" ARTEX_TOKEN="${ARTEX_TOKEN:-}" python3 seed_artex.py --apply)
+}
+
+art_proxy_arg() {
+  # What rotate.py should record as the ARTEX-side proxy.
+  if [ -n "${ART_PROXY_URL:-}" ]; then printf '%s' "$ART_PROXY_URL"; return 0; fi
+  if [ "$WITH_ARTEX" = 1 ] && [ "$EGRESS" != none ]; then
+    printf 'http://host.docker.internal:%s' "$FORWARD_PORT"; return 0
+  fi
+  printf ''
+}
+
+step_egress_up() {
+  say 36 "  bringing egress up ($EGRESS)"
+  local ap; ap=$(art_proxy_arg)
+  if [ -n "$ap" ]; then
+    (cd "$SELF_DIR" && python3 rotate.py up --egress "$EGRESS" --art-proxy-url "$ap")
+  else
+    (cd "$SELF_DIR" && python3 rotate.py up --egress "$EGRESS")
+  fi
+}
+
+# ---------------------------------------------------------------- commands
+cmd_run() {
+  have python3 || die "python3 not found"
+  have curl || die "curl not found"
+  step_sync
+  step_egress_up || warn "egress did not come up cleanly; continuing with recorded route"
+  if ! art_reachable; then
+    if [ "$WITH_ARTEX" = 1 ]; then
+      start_artex
+    else
+      warn "ARTEX is not reachable at $ARTEX_URL"
+      dim "  start it (or re-run with --with-artex and ARTEX_DIR set), then ./start again"
+      dim "  roster synced + route recorded in $STATE/state.json"
+      return 0
+    fi
+  fi
+  if [ "$ART_LOCAL_CONTAINER" = 1 ] && [ "$EGRESS" != none ]; then
+    start_forwarder "$(state_proxy_port)"
+  fi
+  if ! ensure_token; then
+    err "ARTEX is reachable but no usable credentials (set ARTEX_TOKEN or ARTEX_PASSWORD in $CONFIG)"
+    return 1
+  fi
+  step_seed || die "seeding failed (see output above)"
+  echo
+  ok "free models seeded: $(free_count) profile(s) (oc-free/*)"
+  ok "egress: $(state_field method) exit IP $(state_field exit_ip) proxy $(state_field art_proxy_url)"
+  dim "  create a task in ARTEX with the oc-free/* chain + multi-LLM rotation on"
+  dim "  keep the route fresh with: ./start watch   (rotates when ARTEX logs a limit)"
+}
+
+cmd_status() {
+  have python3 || die "python3 not found"
+  local rargs=(status --egress "$EGRESS")
+  [ "${DO_PROBE:-0}" = 1 ] && rargs+=(--probe)
+  [ "${PROBE:-1}" = 0 ] && rargs+=(--no-probe)
+  [ -n "${ART_PROXY_URL:-}" ] && rargs+=(--art-proxy-url "$ART_PROXY_URL")
+  (cd "$SELF_DIR" && python3 rotate.py "${rargs[@]}")
+  echo
+  printf 'OpArt %s\n' "$VERSION"
+  printf '  free models %s (roster: %s/free_models.json)\n' "$(free_count)" "$SELF_DIR"
+  if art_reachable; then
+    printf '  ARTEX       reachable at %s\n' "$ARTEX_URL"
+    if ensure_token; then
+      local n
+      n=$(python3 -c 'import json,os,sys,urllib.request
+try:
+    req=urllib.request.Request(os.environ["ARTEX_URL"]+"/api/llm/profiles",headers={"Authorization":"Bearer "+os.environ["ARTEX_TOKEN"]})
+    profs=json.load(urllib.request.urlopen(req,timeout=10))["profiles"]
+    print(sum(1 for p in profs if p.get("name","").startswith("oc-free/")))
+except Exception:
+    print("?")' 2>/dev/null)
+      printf '  profiles    %s oc-free/* in ARTEX\n' "$n"
+    else
+      printf '  profiles    ? (set ARTEX_TOKEN or ARTEX_PASSWORD in %s to check)\n' "$CONFIG"
+    fi
+  else
+    printf '  ARTEX       not reachable at %s (./start --with-artex can start a compose stack)\n' "$ARTEX_URL"
+  fi
+  printf '  config      %s\n' "$CONFIG"
+  printf '  state       %s\n' "$STATE"
+}
+
+cmd_rotate() {
+  have python3 || die "python3 not found"
+  local apply_args=()
+  if art_reachable && ensure_token; then
+    apply_args=(--apply)
+  else
+    warn "no usable ARTEX auth yet; rotating locally only (re-run ./start to apply)"
+  fi
+  local rargs=(rotate --egress "$EGRESS" "${apply_args[@]}")
+  [ "${PROBE:-1}" = 0 ] && rargs+=(--no-probe)
+  [ -n "${ART_PROXY_URL:-}" ] && rargs+=(--art-proxy-url "$ART_PROXY_URL")
+  if [ "$WITH_ARTEX" = 1 ] && [ -z "${ART_PROXY_URL:-}" ] && [ "$EGRESS" != none ]; then
+    rargs+=(--art-proxy-url "http://host.docker.internal:$FORWARD_PORT")
+  fi
+  (cd "$SELF_DIR" && python3 rotate.py "${rargs[@]}")
+}
+
+cmd_watch() {
+  have python3 || die "python3 not found"
+  local logf=${ART_LOG:-} tap_pid=""
+  if [ -z "$logf" ]; then
+    local dir
+    if dir=$(find_art_dir); then
+      logf=$STATE/artex.log; touch "$logf"
+      (cd "$dir" && docker compose logs -f artex >>"$logf" 2>&1) &
+      tap_pid=$!
+      echo $tap_pid >"$STATE/tap.pid"
+      log "tapping docker compose logs -> $logf (pid $tap_pid)"
+    else
+      die "no ART_LOG set and no ARTEX compose dir found; set ART_LOG= in $CONFIG or pass --art-log FILE"
+    fi
+  fi
+  local rargs=(watch --egress "$EGRESS" --art-log "$logf")
+  if art_reachable && ensure_token; then
+    rargs+=(--apply)
+  else
+    warn "no usable ARTEX auth yet; watching/rotating locally only"
+  fi
+  [ "${PROBE:-1}" = 0 ] && rargs+=(--no-probe)
+  [ -n "${ART_PROXY_URL:-}" ] && rargs+=(--art-proxy-url "$ART_PROXY_URL")
+  if [ "$WITH_ARTEX" = 1 ] && [ -z "${ART_PROXY_URL:-}" ] && [ "$EGRESS" != none ]; then
+    rargs+=(--art-proxy-url "http://host.docker.internal:$FORWARD_PORT")
+  fi
+  (cd "$SELF_DIR" && python3 rotate.py "${rargs[@]}")
+  local rc=$?
+  [ -n "$tap_pid" ] && kill "$tap_pid" 2>/dev/null
+  return $rc
+}
+
+cmd_sync() {
+  have python3 || die "python3 not found"
+  step_sync
+  if [ "${DO_APPLY:-0}" = 1 ]; then
+    art_reachable || die "ARTEX not reachable at $ARTEX_URL"
+    ensure_token || die "no usable ARTEX credentials (set ARTEX_TOKEN/ARTEX_PASSWORD in $CONFIG)"
+    step_seed
+  fi
+}
+
+cmd_test() {
+  have python3 || die "python3 not found"
+  (cd "$SELF_DIR" && python3 -m unittest test_rotate test_sync) || return 1
+  (cd "$SELF_DIR" && python3 rotate.py test)
+}
+
+usage() {
+  cat <<EOF
+OpArt $VERSION - ARTEX on opencode's free models, kept alive past the free-tier limit.
+
+  ./start [options]          sync roster, bring egress up, seed ARTEX, apply route
+  ./start status [--probe]   route, exit IP, roster, ARTEX reachability
+  ./start rotate             verified hunt for a new exit IP (applied to ARTEX)
+  ./start watch              tail ARTEX's log; rotate on limit lines
+  ./start sync [--apply]     refresh the free-model roster (+ seed with --apply)
+  ./start test               offline tests
+
+options
+  --egress auto|warp|tor|proxy|exec|none
+  --with-artex               start the ARTEX compose stack if it is not reachable
+  --art-dir DIR              ARTEX checkout with docker-compose.yml
+  --art-url URL              ARTEX base URL (default $ARTEX_URL or http://127.0.0.1:8787)
+  --art-log FILE             ARTEX log file for watch
+  --art-proxy-url URL        proxy as ARTEX sees it (e.g. http://host.docker.internal:40001)
+  --apply                      (sync) also seed into ARTEX
+  --probe | --no-probe         chat-probe the current route (status) / disable hunt probe
+  --dry-run                    print the plan, change nothing
+  -h, --help
+
+config: $CONFIG   (an environment variable wins over the file)
+  EGRESS=auto ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN= ARTEX_PASSWORD=
+  ARTEX_DIR= ART_PROXY_URL= ART_LOG= WITH_ARTEX=0 FORWARD_PORT=40001 PROBE=1
+  WARP_PORT=40000 TOR_SOCKS=9050 TOR_HTTP=8118 PROXY_LIST= EGRESS_CMD=
+  ROTATE_TRIES=8 ROTATE_GATE_MAX=5 ROTATE_GATE_WINDOW=1800 ASK_COOLDOWN=600
+
+first run (fresh ARTEX stack):
+  ./start --with-artex --art-dir /path/to/ARTEX
+  # creates .env there if missing, waits for the UI, initializes the admin
+  # (password saved to $STATE/creds, chmod 600), seeds, applies the route.
+EOF
+}
+
+# ---------------------------------------------------------------- main
+main() {
+  local cmd=run
+  case ${1:-} in
+    status|rotate|watch|sync|test|help|-h|--help) cmd=$1; shift ;;
+    -*) ;;
+    "") ;;
+    *) cmd=$1; shift ;;
+  esac
+
+  DO_PROBE=0; DO_APPLY=0; DRY=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --egress) EGRESS=$2; shift 2 ;;
+      --with-artex) WITH_ARTEX=1; shift ;;
+      --art-dir) ARTEX_DIR=$2; shift 2 ;;
+      --art-url) ARTEX_URL=$2; shift 2 ;;
+      --art-log) ART_LOG=$2; shift 2 ;;
+      --art-proxy-url) ART_PROXY_URL=$2; shift 2 ;;
+      --apply) DO_APPLY=1; shift ;;
+      --probe) DO_PROBE=1; shift ;;
+      --no-probe) PROBE=0; shift ;;
+      --dry-run) DRY=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) err "unknown option: $1"; usage; exit 2 ;;
+    esac
+  done
+  case $cmd in
+    status|rotate|watch|sync|test|run|help) ;;
+    *) err "unknown command: $cmd"; usage; exit 2 ;;
+  esac
+
+  load_config
+  export_pass_env
+  init_state
+  export ARTEX_URL
+
+  if [ "$DRY" = 1 ]; then
+    printf 'OpArt %s (dry run)\n' "$VERSION"
+    printf '  command    %s\n' "$cmd"
+    printf '  egress     %s (probe %s)\n' "$EGRESS" "$PROBE"
+    printf '  artex      %s (dir: %s, with-artex: %s)\n' "$ARTEX_URL" "${ARTEX_DIR:-auto}" "$WITH_ARTEX"
+    printf '  art-proxy  %s\n' "$(art_proxy_arg)"
+    printf '  config     %s\n' "$CONFIG"
+    printf '  state      %s\n' "$STATE"
+    case $cmd in
+      run) printf '  plan       sync roster -> egress up -> (start ARTEX if asked) -> seed + apply\n' ;;
+      rotate) printf '  plan       rotate.py rotate (verified hunt, applied if ARTEX auth available)\n' ;;
+      watch) printf '  plan       rotate.py watch --art-log %s\n' "${ART_LOG:-<docker logs tap>}" ;;
+      sync) printf '  plan       sync_free_models.py%s\n' "$([ "$DO_APPLY" = 1 ] && echo ' + seed --apply')" ;;
+      status) printf '  plan       rotate.py status (resolves egress; no roster fetch)\n' ;;
+      test) printf '  plan       unit tests + offline hunt self-test\n' ;;
+    esac
+    exit 0
+  fi
+
+  case $cmd in
+    help) usage ;;
+    run) cmd_run ;;
+    status) cmd_status ;;
+    rotate) cmd_rotate ;;
+    watch) cmd_watch ;;
+    sync) cmd_sync ;;
+    test) cmd_test ;;
+  esac
+}
+
+main "$@"

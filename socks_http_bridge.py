@@ -139,11 +139,44 @@ def handle(conn, socks_host, socks_port):
             pass
 
 
+def forward_main(spec):
+    """Raw TCP forward: spec is LISTEN=TARGET, e.g. 0.0.0.0:40001=127.0.0.1:18118.
+
+    Used when ARTEX runs in Docker: the container reaches the host-listen
+    bridge/WARP proxy through host.docker.internal:<forward-port>.
+    """
+    listen_s, _, target_s = spec.partition("=")
+    lh, _, lp = listen_s.rpartition(":")
+    th, _, tp = target_s.rpartition(":")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((lh or "0.0.0.0", int(lp)))
+    srv.listen(50)
+    print(f"tcp-forward {listen_s} -> {target_s}", flush=True)
+
+    def handle(client):
+        try:
+            upstream = socket.create_connection((th, int(tp)), timeout=30)
+        except OSError:
+            client.close()
+            return
+        threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+        pump(upstream, client)
+
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--listen", default="127.0.0.1:8118")
     ap.add_argument("--socks", default="127.0.0.1:9050")
+    ap.add_argument("--forward", help="raw TCP forward LISTEN=TARGET (overrides --listen/--socks)")
     args = ap.parse_args()
+    if args.forward:
+        forward_main(args.forward)
+        return
     lh, _, lp = args.listen.rpartition(":")
     sh, _, sp = args.socks.rpartition(":")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

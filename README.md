@@ -43,13 +43,33 @@ models** — `big-pickle`, `deepseek-v4.1-flash-free`, `flint-v1.1-free`,
 
 ## Use
 
-```bash
-# 1. Refresh the roster (prints drift vs the previous run; idempotent)
-./sync-and-seed.sh
+Just `./start` (OP-style, one config file at `~/.config/opart/config`):
 
-# 2. Push/update ARTEX profiles (needs a logged-in ARTEX JWT)
+```bash
+./start                        # sync roster → egress up → seed ARTEX → apply route
+./start --with-artex --art-dir /path/to/ARTEX
+                               # ↑ also starts the ARTEX compose stack if unreachable
+                               #   (creates its .env if missing, initializes the admin,
+                               #   password saved to ~/.local/state/artex-opencode/creds)
+./start status                 # route, exit IP, roster size, ARTEX/profile reachability
+./start rotate                 # verified hunt for a fresh exit IP, applied to ARTEX
+./start watch                  # tail ARTEX's log; rotate on limit lines
+./start sync [--apply]         # roster only (+ seed with --apply)
+./start test                   # offline tests
+```
+
+`./start` with no flags against an already-running ARTEX does the whole
+setup: refresh the free roster (drift printed, idempotent), bring the
+egress route up (`EGRESS=auto|warp|tor|proxy|exec|none`, OP order), log in
+with `ARTEX_PASSWORD` from config (or the saved `creds` from a fresh-stack
+bootstrap), and seed + apply. Set `OPENCODE_API_KEY=...` only if you want
+an account key instead of the default literal `public` key.
+
+Manual equivalent (what `./start` runs):
+
+```bash
+./sync-and-seed.sh                                            # roster only
 ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN=<jwt> ./sync-and-seed.sh --apply
-# OPENCODE_API_KEY=... to use a real account key instead of "public"
 ```
 
 Seeding creates/updates one profile per free model named `oc-free/<model>`,
