@@ -782,6 +782,16 @@ def hunt(ctx, method, proxy):
 # --------------------------------------------------------------- state + ARTEX apply
 def save_state(ctx, method, proxy, ip="", loc=""):
     art_proxy = ctx.cfg["ART_PROXY_URL"] if ctx.cfg["ART_PROXY_URL"] else proxy
+    # Preserve a previously applied non-loopback ARTEX proxy (containerized
+    # ARTEX): a status run must not clobber it with the loopback bridge URL.
+    if not ctx.cfg["ART_PROXY_URL"]:
+        try:
+            with open(ctx.state_json) as f:
+                prev_art = json.load(f).get("art_proxy_url", "")
+            if prev_art and "127.0.0.1" not in prev_art and "localhost" not in prev_art:
+                art_proxy = prev_art
+        except Exception:  # noqa: BLE001
+            pass
     doc = {"method": method, "proxy_url": proxy, "art_proxy_url": art_proxy,
            "exit_ip": ip, "loc": loc, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     try:

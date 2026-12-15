@@ -53,6 +53,7 @@ warn() { say 33 "  $*"; }
 err()  { say 31 "  $*"; }
 dim()  { say 90 "  $*"; }
 die()  { err "$*"; exit 1; }
+SETSID=""; have setsid && SETSID="setsid"   # detach daemons from our session
 
 load_config() {
   [ -f "$CONFIG" ] || return 0
@@ -267,7 +268,7 @@ start_forwarder() {  # $1 = local proxy port on the host
     log "forwarder port $FORWARD_PORT already listening (assuming ours)"
     return 0
   fi
-  nohup python3 "$SELF_DIR/socks_http_bridge.py" --forward \
+  $SETSID nohup python3 "$SELF_DIR/socks_http_bridge.py" --forward \
     "0.0.0.0:$FORWARD_PORT=127.0.0.1:$local_port" >>"$STATE/forwarder.log" 2>&1 &
   echo $! >"$STATE/forwarder.pid"
   sleep 1
@@ -324,7 +325,7 @@ start_cloudflare() {
   fi
   : >>"$STATE/cloudflared.log"
   if [ -n "${CF_TUNNEL_NAME:-}" ]; then
-    nohup "$cf" tunnel run "$CF_TUNNEL_NAME" >>"$STATE/cloudflared.log" 2>&1 &
+    $SETSID nohup "$cf" tunnel run "$CF_TUNNEL_NAME" >>"$STATE/cloudflared.log" 2>&1 &
     echo $! >"$STATE/cloudflared.pid"
     say 36 "  cloudflare named tunnel '$CF_TUNNEL_NAME' starting (your DNS route decides the URL)"
     log "cloudflare: named tunnel $CF_TUNNEL_NAME pid $(cat "$STATE/cloudflared.pid")"
@@ -332,7 +333,7 @@ start_cloudflare() {
   fi
   local target="http://127.0.0.1:$(art_port)" before
   before=$(cf_url_from_log)
-  nohup "$cf" tunnel --url "$target" >>"$STATE/cloudflared.log" 2>&1 &
+  $SETSID nohup "$cf" tunnel --url "$target" >>"$STATE/cloudflared.log" 2>&1 &
   echo $! >"$STATE/cloudflared.pid"
   url=""
   for ((i = 1; i <= 30; i++)); do
@@ -363,7 +364,14 @@ step_seed() {
 art_proxy_arg() {
   # What rotate.py should record as the ARTEX-side proxy.
   if [ -n "${ART_PROXY_URL:-}" ]; then printf '%s' "$ART_PROXY_URL"; return 0; fi
-  if [ "$WITH_ARTEX" = 1 ] && [ "$EGRESS" != none ]; then
+  # Reuse the route a previous ./start run applied (e.g. containerized ARTEX
+  # via host.docker.internal) — loopback values are useless to ARTEX's guard.
+  local st; st=$(state_field art_proxy_url)
+  case $st in
+    *127.0.0.1*|*localhost*|"") ;;
+    *) printf '%s' "$st"; return 0 ;;
+  esac
+  if [ "$EGRESS" != none ] && { [ "$WITH_ARTEX" = 1 ] || find_art_dir >/dev/null 2>&1; }; then
     printf 'http://host.docker.internal:%s' "$FORWARD_PORT"; return 0
   fi
   printf ''
@@ -459,10 +467,8 @@ cmd_rotate() {
   fi
   local rargs=(rotate --egress "$EGRESS" "${apply_args[@]}")
   [ "${PROBE:-1}" = 0 ] && rargs+=(--no-probe)
-  [ -n "${ART_PROXY_URL:-}" ] && rargs+=(--art-proxy-url "$ART_PROXY_URL")
-  if [ "$WITH_ARTEX" = 1 ] && [ -z "${ART_PROXY_URL:-}" ] && [ "$EGRESS" != none ]; then
-    rargs+=(--art-proxy-url "http://host.docker.internal:$FORWARD_PORT")
-  fi
+  local ap; ap=$(art_proxy_arg)
+  [ -n "$ap" ] && rargs+=(--art-proxy-url "$ap")
   (cd "$SELF_DIR" && python3 rotate.py "${rargs[@]}")
 }
 
@@ -492,10 +498,8 @@ cmd_watch() {
     warn "no usable ARTEX auth yet; watching/rotating locally only"
   fi
   [ "${PROBE:-1}" = 0 ] && rargs+=(--no-probe)
-  [ -n "${ART_PROXY_URL:-}" ] && rargs+=(--art-proxy-url "$ART_PROXY_URL")
-  if [ "$WITH_ARTEX" = 1 ] && [ -z "${ART_PROXY_URL:-}" ] && [ "$EGRESS" != none ]; then
-    rargs+=(--art-proxy-url "http://host.docker.internal:$FORWARD_PORT")
-  fi
+  local ap; ap=$(art_proxy_arg)
+  [ -n "$ap" ] && rargs+=(--art-proxy-url "$ap")
   (cd "$SELF_DIR" && python3 rotate.py "${rargs[@]}")
   local rc=$?
   [ -n "$tap_pid" ] && kill "$tap_pid" 2>/dev/null
