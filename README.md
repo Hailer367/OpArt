@@ -82,7 +82,9 @@ admin password is also saved to `~/.local/state/artex-opencode/creds`
 without digging. Change the admin password in ARTEX afterwards if you like;
 update `ARTEX_PASSWORD=` in `~/.config/opart/config` to match.
 
-With `--cloudflare` (or `CLOUDFLARE=1` in config), `./start` also exposes
+With `--cloudflare` (or `CLOUDFLARE=1` in config; `watch` enables it by
+default, opt out with `--no-cloudflare` or explicit `CLOUDFLARE=0`),
+`./start` also exposes
 the UI through a Cloudflare Tunnel: a quick tunnel by default
 (`https://<random>.trycloudflare.com`, printed at startup, shown by
 `./start status`, reused across `./start` runs while the process lives), or

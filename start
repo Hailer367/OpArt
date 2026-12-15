@@ -64,6 +64,7 @@ load_config() {
     [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
     case $RESERVED in *" $k "*) continue ;; esac
     case $ENV_KEYS in *" $k "*) continue ;; esac
+    [ "$k" = CLOUDFLARE ] && CF_EXPLICIT=1
     printf -v "$k" '%s' "$v"
   done <"$CONFIG"
 }
@@ -329,13 +330,14 @@ start_cloudflare() {
     log "cloudflare: named tunnel $CF_TUNNEL_NAME pid $(cat "$STATE/cloudflared.pid")"
     return 0
   fi
-  local target="http://127.0.0.1:$(art_port)"
+  local target="http://127.0.0.1:$(art_port)" before
+  before=$(cf_url_from_log)
   nohup "$cf" tunnel --url "$target" >>"$STATE/cloudflared.log" 2>&1 &
   echo $! >"$STATE/cloudflared.pid"
   url=""
   for ((i = 1; i <= 30; i++)); do
     url=$(cf_url_from_log)
-    [ -n "$url" ] && break
+    [ -n "$url" ] && [ "$url" != "$before" ] && break
     sleep 1
   done
   if [ -n "$url" ]; then
@@ -479,6 +481,10 @@ cmd_watch() {
       die "no ART_LOG set and no ARTEX compose dir found; set ART_LOG= in $CONFIG or pass --art-log FILE"
     fi
   fi
+  # watch exposes the UI via Cloudflare by default (opt out with
+  # --no-cloudflare or an explicit CLOUDFLARE=0 in env/config)
+  if [ "${CF_EXPLICIT:-0}" != 1 ]; then CLOUDFLARE=1; export CLOUDFLARE; fi
+  start_cloudflare
   local rargs=(watch --egress "$EGRESS" --art-log "$logf")
   if art_reachable && ensure_token; then
     rargs+=(--apply)
@@ -520,6 +526,7 @@ OpArt $VERSION - ARTEX on opencode's free models, kept alive past the free-tier 
   ./start status [--probe]   route, exit IP, roster, ARTEX reachability
   ./start rotate             verified hunt for a new exit IP (applied to ARTEX)
   ./start watch              tail ARTEX's log; rotate on limit lines
+                             (Cloudflare tunnel on by default; --no-cloudflare opts out)
   ./start sync [--apply]     refresh the free-model roster (+ seed with --apply)
   ./start test               offline tests
 
@@ -532,6 +539,7 @@ options
   --art-proxy-url URL        proxy as ARTEX sees it (e.g. http://host.docker.internal:40001)
   --cloudflare               expose the UI via Cloudflare Tunnel (quick tunnel, or
                              named tunnel when CF_TUNNEL_NAME= is set)
+  --no-cloudflare            don't expose the UI (watch enables it by default)
   --apply                      (sync) also seed into ARTEX
   --probe | --no-probe         chat-probe the current route (status) / disable hunt probe
   --dry-run                    print the plan, change nothing
@@ -570,7 +578,8 @@ main() {
       --art-url) ARTEX_URL=$2; shift 2 ;;
       --art-log) ART_LOG=$2; shift 2 ;;
       --art-proxy-url) ART_PROXY_URL=$2; shift 2 ;;
-      --cloudflare) CLOUDFLARE=1; shift ;;
+      --cloudflare) CLOUDFLARE=1; CF_EXPLICIT=1; shift ;;
+      --no-cloudflare) CLOUDFLARE=0; CF_EXPLICIT=1; shift ;;
       --apply) DO_APPLY=1; shift ;;
       --probe) DO_PROBE=1; shift ;;
       --no-probe) PROBE=0; shift ;;
@@ -584,6 +593,7 @@ main() {
     *) err "unknown command: $cmd"; usage; exit 2 ;;
   esac
 
+  case $ENV_KEYS in *" CLOUDFLARE "*) CF_EXPLICIT=1 ;; esac
   load_config
   export_pass_env
   init_state
@@ -595,7 +605,9 @@ main() {
     printf '  egress     %s (probe %s)\n' "$EGRESS" "$PROBE"
     printf '  artex      %s (dir: %s, with-artex: %s)\n' "$ARTEX_URL" "${ARTEX_DIR:-auto}" "$WITH_ARTEX"
     printf '  art-proxy  %s\n' "$(art_proxy_arg)"
-    [ "${CLOUDFLARE:-0}" = 1 ] && printf '  cloudflare tunnel: on%s\n' "${CF_TUNNEL_NAME:+ (named: $CF_TUNNEL_NAME)}"
+    local eff_cf=$CLOUDFLARE
+    [ "$cmd" = watch ] && [ "${CF_EXPLICIT:-0}" != 1 ] && eff_cf=1
+    [ "$eff_cf" = 1 ] && printf '  cloudflare tunnel: on%s\n' "${CF_TUNNEL_NAME:+ (named: $CF_TUNNEL_NAME)}"
     printf '  config     %s\n' "$CONFIG"
     printf '  state      %s\n' "$STATE"
     case $cmd in
