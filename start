@@ -37,6 +37,8 @@ WITH_ARTEX=${WITH_ARTEX:-0}            # 1 = start the ARTEX compose stack if it
 FORWARD_PORT=${FORWARD_PORT:-40001}    # host port forwarding to the local egress proxy (containerized ARTEX)
 CLOUDFLARE=${CLOUDFLARE:-0}            # 1 = expose the UI via Cloudflare Tunnel (--cloudflare)
 CF_TUNNEL_NAME=${CF_TUNNEL_NAME:-}     # named tunnel to run instead of a quick tunnel
+CF_TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:-}   # remote-managed tunnel connector token (takes precedence)
+CF_HOSTNAME=${CF_HOSTNAME:-}           # public hostname for token tunnels (for display)
 PROBE=${PROBE:-1}                      # rotate.py probe (1 = prove each new IP with a chat ping)
 AUTO_INSTALL=${AUTO_INSTALL:-1}        # pass-through to rotate.py (WARP install)
 CONFIG=${OPART_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opart/config}
@@ -324,6 +326,13 @@ start_cloudflare() {
     fi
   fi
   : >>"$STATE/cloudflared.log"
+  if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+    $SETSID nohup "$cf" tunnel run --token "$CF_TUNNEL_TOKEN" >>"$STATE/cloudflared.log" 2>&1 &
+    echo $! >"$STATE/cloudflared.pid"
+    say 36 "  cloudflare token tunnel starting${CF_HOSTNAME:+: https://$CF_HOSTNAME}"
+    log "cloudflare: token tunnel pid $(cat "$STATE/cloudflared.pid")"
+    return 0
+  fi
   if [ -n "${CF_TUNNEL_NAME:-}" ]; then
     $SETSID nohup "$cf" tunnel run "$CF_TUNNEL_NAME" >>"$STATE/cloudflared.log" 2>&1 &
     echo $! >"$STATE/cloudflared.pid"
@@ -552,7 +561,7 @@ options
 config: $CONFIG   (an environment variable wins over the file)
   EGRESS=auto ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN= ARTEX_PASSWORD=
   ARTEX_DIR= ART_PROXY_URL= ART_LOG= WITH_ARTEX=0 FORWARD_PORT=40001 PROBE=1
-  CLOUDFLARE=0 CF_TUNNEL_NAME=
+  CLOUDFLARE=0 CF_TUNNEL_NAME= CF_TUNNEL_TOKEN= CF_HOSTNAME=
   WARP_PORT=40000 TOR_SOCKS=9050 TOR_HTTP=8118 PROXY_LIST= EGRESS_CMD=
   ROTATE_TRIES=8 ROTATE_GATE_MAX=5 ROTATE_GATE_WINDOW=1800 ASK_COOLDOWN=600
 
@@ -611,7 +620,10 @@ main() {
     printf '  art-proxy  %s\n' "$(art_proxy_arg)"
     local eff_cf=$CLOUDFLARE
     [ "$cmd" = watch ] && [ "${CF_EXPLICIT:-0}" != 1 ] && eff_cf=1
-    [ "$eff_cf" = 1 ] && printf '  cloudflare tunnel: on%s\n' "${CF_TUNNEL_NAME:+ (named: $CF_TUNNEL_NAME)}"
+    local cf_desc=""
+    [ -n "${CF_TUNNEL_TOKEN:-}" ] && cf_desc=" (token${CF_HOSTNAME:+: https://$CF_HOSTNAME})"
+    [ -z "$cf_desc" ] && [ -n "${CF_TUNNEL_NAME:-}" ] && cf_desc=" (named: $CF_TUNNEL_NAME)"
+    [ "$eff_cf" = 1 ] && printf '  cloudflare tunnel: on%s\n' "$cf_desc"
     printf '  config     %s\n' "$CONFIG"
     printf '  state      %s\n' "$STATE"
     case $cmd in

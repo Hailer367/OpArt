@@ -92,7 +92,14 @@ a named tunnel when `CF_TUNNEL_NAME=` is set (URL comes from your DNS
 route). `cloudflared` is auto-downloaded to the state dir if missing
 (`AUTO_INSTALL=1`). Quick-tunnel URLs are guessable-by-no-one but public to
 anyone who has the link — the ARTEX login password still protects the UI;
-treat the URL like a password anyway.
+treat the URL like a password anyway. If quick-tunnel DNS never resolves
+from your server's egress (observed in testing: tunnels register but
+`*.trycloudflare.com` names stay NXDOMAIN on both 1.1.1.1 and Google
+resolvers), use a token tunnel instead: create a tunnel in Zero Trust
+(Networks → Tunnels), add a public-hostname route to
+`http://localhost:8787`, then set `CF_TUNNEL_TOKEN=<connector token>` and
+`CF_HOSTNAME=<hostname>` in `~/.config/opart/config` and run
+`./start watch` — token tunnels take precedence over quick/named ones.
 
 Seeding creates/updates one profile per free model named `oc-free/<model>`,
 with correct format/base URL, real context window (capped at ARTEX's 1000K),
