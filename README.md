@@ -72,6 +72,26 @@ Manual equivalent (what `./start` runs):
 ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN=<jwt> ./sync-and-seed.sh --apply
 ```
 
+Generated secrets are **printed to the terminal** (stdout only, never the log
+file) when first created: the stack `.env` passwords
+(`POSTGRES_PASSWORD`, `ARTEX_RUNNER_TOKEN`) and, on first admin init, the
+ARTEX username/password plus the one-time setup token that was used. The
+admin password is also saved to `~/.local/state/artex-opencode/creds`
+(chmod 600) and re-printed in the `./start` summary as
+`UI login: <url> user=ARTEX password=…` so you can sign in to the web UI
+without digging. Change the admin password in ARTEX afterwards if you like;
+update `ARTEX_PASSWORD=` in `~/.config/opart/config` to match.
+
+With `--cloudflare` (or `CLOUDFLARE=1` in config), `./start` also exposes
+the UI through a Cloudflare Tunnel: a quick tunnel by default
+(`https://<random>.trycloudflare.com`, printed at startup, shown by
+`./start status`, reused across `./start` runs while the process lives), or
+a named tunnel when `CF_TUNNEL_NAME=` is set (URL comes from your DNS
+route). `cloudflared` is auto-downloaded to the state dir if missing
+(`AUTO_INSTALL=1`). Quick-tunnel URLs are guessable-by-no-one but public to
+anyone who has the link — the ARTEX login password still protects the UI;
+treat the URL like a password anyway.
+
 Seeding creates/updates one profile per free model named `oc-free/<model>`,
 with correct format/base URL, real context window (capped at ARTEX's 1000K),
 streaming on, and `session_header_mode=auto` (without it the gateway returns

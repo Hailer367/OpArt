@@ -35,6 +35,8 @@ ART_PROXY_URL=${ART_PROXY_URL:-}       # proxy as ARTEX sees it (e.g. http://hos
 ART_LOG=${ART_LOG:-}                   # ARTEX log file for watch (docker logs tap if unset + compose found)
 WITH_ARTEX=${WITH_ARTEX:-0}            # 1 = start the ARTEX compose stack if it is not reachable
 FORWARD_PORT=${FORWARD_PORT:-40001}    # host port forwarding to the local egress proxy (containerized ARTEX)
+CLOUDFLARE=${CLOUDFLARE:-0}            # 1 = expose the UI via Cloudflare Tunnel (--cloudflare)
+CF_TUNNEL_NAME=${CF_TUNNEL_NAME:-}     # named tunnel to run instead of a quick tunnel
 PROBE=${PROBE:-1}                      # rotate.py probe (1 = prove each new IP with a chat ping)
 AUTO_INSTALL=${AUTO_INSTALL:-1}        # pass-through to rotate.py (WARP install)
 CONFIG=${OPART_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opart/config}
@@ -180,16 +182,21 @@ rand_hex() {  # $1 = bytes
 ensure_artex_env() {  # $1 = art dir: create .env if absent; allowlist our proxy host:port
   local dir=$1 envf=$1/.env want="host.docker.internal:$FORWARD_PORT"
   if [ ! -f "$envf" ]; then
+    local pg rt
+    pg=$(rand_hex 16); rt=$(rand_hex 32)
     umask 077
     {
-      printf 'POSTGRES_PASSWORD=%s\n' "$(rand_hex 16)"
-      printf 'ARTEX_RUNNER_TOKEN=%s\n' "$(rand_hex 32)"
+      printf 'POSTGRES_PASSWORD=%s\n' "$pg"
+      printf 'ARTEX_RUNNER_TOKEN=%s\n' "$rt"
       printf 'ARTEX_BIND_ADDR=127.0.0.1\n'
       printf 'ARTEX_LLM_PRIVATE_ENDPOINTS=%s\n' "$want"
     } >"$envf"
     chmod 600 "$envf"
     log "created $envf (generated secrets; edit before any real exposure)"
     ok "created $envf with generated secrets"
+    say 36 "  generated secrets in $envf (save these):"
+    dim "    POSTGRES_PASSWORD=$pg"
+    dim "    ARTEX_RUNNER_TOKEN=$rt"
     return 0
   fi
   if ! grep -q '^ARTEX_LLM_PRIVATE_ENDPOINTS=' "$envf"; then
@@ -218,6 +225,11 @@ bootstrap_art_auth() {
       umask 077; printf 'ARTEX_PASSWORD=%s\n' "$pw" >"$STATE/creds"; chmod 600 "$STATE/creds"
       ARTEX_TOKEN=$tok; export ARTEX_TOKEN
       ok "ARTEX admin initialized; password saved to $STATE/creds (chmod 600)"
+      say 36 "  ARTEX first-run credentials (save these!):"
+      dim "    UI:               $ARTEX_URL"
+      dim "    username:         ARTEX"
+      dim "    password:         $pw"
+      dim "    setup token used: $setup_tok"
       log "art: init via setup token succeeded"
       return 0
     fi
@@ -262,6 +274,76 @@ start_forwarder() {  # $1 = local proxy port on the host
     ok "proxy forwarder 0.0.0.0:$FORWARD_PORT -> 127.0.0.1:$local_port (pid $(cat "$STATE/forwarder.pid"))"
   else
     warn "forwarder did not come up (see $STATE/forwarder.log)"
+  fi
+}
+
+# ---------------------------------------------------------------- cloudflare
+cf_binary() {
+  local cf="$STATE/bin/cloudflared" arch
+  [ -x "$cf" ] && { printf '%s' "$cf"; return 0; }
+  if have cloudflared; then command -v cloudflared; return 0; fi
+  [ "$AUTO_INSTALL" != 1 ] && return 1
+  arch=$(uname -m)
+  case $arch in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) warn "cloudflared: unsupported arch $arch" >&2; return 1 ;;
+  esac
+  mkdir -p "$STATE/bin"
+  say 36 "  installing cloudflared (one time)" >&2
+  curl -fsSL -m 300 -o "$cf.tmp" \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch" || return 1
+  chmod +x "$cf.tmp" && mv "$cf.tmp" "$cf"
+  printf '%s' "$cf"
+}
+
+art_port() {
+  python3 -c 'import os
+from urllib.parse import urlparse
+u=urlparse(os.environ.get("ARTEX_URL","http://127.0.0.1:8787"))
+print(u.port or (443 if u.scheme=="https" else 80))' 2>/dev/null
+}
+
+cf_url_from_log() {
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$STATE/cloudflared.log" 2>/dev/null | tail -1
+}
+
+start_cloudflare() {
+  [ "${CLOUDFLARE:-0}" = 1 ] || return 0
+  local cf pid url i
+  cf=$(cf_binary) || { warn "cloudflared not available (install it or set AUTO_INSTALL=1); skipping tunnel"; return 0; }
+  if [ -f "$STATE/cloudflared.pid" ]; then
+    pid=$(cat "$STATE/cloudflared.pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      url=$(cf_url_from_log)
+      ok "cloudflare tunnel already running${url:+: $url}"
+      log "cloudflare: reusing pid $pid"
+      return 0
+    fi
+  fi
+  : >>"$STATE/cloudflared.log"
+  if [ -n "${CF_TUNNEL_NAME:-}" ]; then
+    nohup "$cf" tunnel run "$CF_TUNNEL_NAME" >>"$STATE/cloudflared.log" 2>&1 &
+    echo $! >"$STATE/cloudflared.pid"
+    say 36 "  cloudflare named tunnel '$CF_TUNNEL_NAME' starting (your DNS route decides the URL)"
+    log "cloudflare: named tunnel $CF_TUNNEL_NAME pid $(cat "$STATE/cloudflared.pid")"
+    return 0
+  fi
+  local target="http://127.0.0.1:$(art_port)"
+  nohup "$cf" tunnel --url "$target" >>"$STATE/cloudflared.log" 2>&1 &
+  echo $! >"$STATE/cloudflared.pid"
+  url=""
+  for ((i = 1; i <= 30; i++)); do
+    url=$(cf_url_from_log)
+    [ -n "$url" ] && break
+    sleep 1
+  done
+  if [ -n "$url" ]; then
+    say 36 "  ARTEX UI via Cloudflare: $url"
+    warn "  quick tunnel: anyone with this link reaches the login page (password still required)"
+    log "cloudflare: quick tunnel $url pid $(cat "$STATE/cloudflared.pid")"
+  else
+    warn "cloudflare tunnel starting but no URL yet (see $STATE/cloudflared.log)"
   fi
 }
 
@@ -311,6 +393,7 @@ cmd_run() {
       return 0
     fi
   fi
+  start_cloudflare
   if [ "$ART_LOCAL_CONTAINER" = 1 ] && [ "$EGRESS" != none ]; then
     start_forwarder "$(state_proxy_port)"
   fi
@@ -322,6 +405,8 @@ cmd_run() {
   echo
   ok "free models seeded: $(free_count) profile(s) (oc-free/*)"
   ok "egress: $(state_field method) exit IP $(state_field exit_ip) proxy $(state_field art_proxy_url)"
+  local cpw; cpw=$(creds_password)
+  [ -n "$cpw" ] && dim "  UI login: $ARTEX_URL  user=ARTEX  password=$cpw"
   dim "  create a task in ARTEX with the oc-free/* chain + multi-LLM rotation on"
   dim "  keep the route fresh with: ./start watch   (rotates when ARTEX logs a limit)"
 }
@@ -338,6 +423,10 @@ cmd_status() {
   printf '  free models %s (roster: %s/free_models.json)\n' "$(free_count)" "$SELF_DIR"
   if art_reachable; then
     printf '  ARTEX       reachable at %s\n' "$ARTEX_URL"
+    local cfp; cfp=$(cat "$STATE/cloudflared.pid" 2>/dev/null)
+    if [ -n "$cfp" ] && kill -0 "$cfp" 2>/dev/null; then
+      printf '  tunnel      %s (cloudflare, pid %s)\n' "$(cf_url_from_log)" "$cfp"
+    fi
     if ensure_token; then
       local n
       n=$(python3 -c 'import json,os,sys,urllib.request
@@ -441,6 +530,8 @@ options
   --art-url URL              ARTEX base URL (default $ARTEX_URL or http://127.0.0.1:8787)
   --art-log FILE             ARTEX log file for watch
   --art-proxy-url URL        proxy as ARTEX sees it (e.g. http://host.docker.internal:40001)
+  --cloudflare               expose the UI via Cloudflare Tunnel (quick tunnel, or
+                             named tunnel when CF_TUNNEL_NAME= is set)
   --apply                      (sync) also seed into ARTEX
   --probe | --no-probe         chat-probe the current route (status) / disable hunt probe
   --dry-run                    print the plan, change nothing
@@ -449,6 +540,7 @@ options
 config: $CONFIG   (an environment variable wins over the file)
   EGRESS=auto ARTEX_URL=http://127.0.0.1:8787 ARTEX_TOKEN= ARTEX_PASSWORD=
   ARTEX_DIR= ART_PROXY_URL= ART_LOG= WITH_ARTEX=0 FORWARD_PORT=40001 PROBE=1
+  CLOUDFLARE=0 CF_TUNNEL_NAME=
   WARP_PORT=40000 TOR_SOCKS=9050 TOR_HTTP=8118 PROXY_LIST= EGRESS_CMD=
   ROTATE_TRIES=8 ROTATE_GATE_MAX=5 ROTATE_GATE_WINDOW=1800 ASK_COOLDOWN=600
 
@@ -478,6 +570,7 @@ main() {
       --art-url) ARTEX_URL=$2; shift 2 ;;
       --art-log) ART_LOG=$2; shift 2 ;;
       --art-proxy-url) ART_PROXY_URL=$2; shift 2 ;;
+      --cloudflare) CLOUDFLARE=1; shift ;;
       --apply) DO_APPLY=1; shift ;;
       --probe) DO_PROBE=1; shift ;;
       --no-probe) PROBE=0; shift ;;
@@ -502,6 +595,7 @@ main() {
     printf '  egress     %s (probe %s)\n' "$EGRESS" "$PROBE"
     printf '  artex      %s (dir: %s, with-artex: %s)\n' "$ARTEX_URL" "${ARTEX_DIR:-auto}" "$WITH_ARTEX"
     printf '  art-proxy  %s\n' "$(art_proxy_arg)"
+    [ "${CLOUDFLARE:-0}" = 1 ] && printf '  cloudflare tunnel: on%s\n' "${CF_TUNNEL_NAME:+ (named: $CF_TUNNEL_NAME)}"
     printf '  config     %s\n' "$CONFIG"
     printf '  state      %s\n' "$STATE"
     case $cmd in
